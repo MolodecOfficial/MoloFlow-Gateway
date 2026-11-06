@@ -1,10 +1,9 @@
 // api/index.ts
-import type { VercelRequest, VercelResponse } from '@vercel/node'
-import { createApp } from '../src/app.js'
+import { createApp } from '../src/app'
 
-let appPromise: ReturnType<typeof createApp> | null = null
+let appPromise: any = null
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
+export default async function handler(req: any, res: any) {
     if (!appPromise) {
         appPromise = createApp().then(async (app) => {
             await app.ready()
@@ -13,7 +12,5 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     const app = await appPromise
-
-    // Прокидываем запрос в Fastify
     app.server.emit('request', req, res)
 }
