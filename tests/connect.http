@@ -1,8 +1,0 @@
-POST http://localhost:4000/connections
-Content-Type: application/json
-
-{
-  "inn": "123456789012",
-  "keypass": "bmp-dev_number_ONE1*1&2",
-  "integrationName": "BMP Web"
-}
