@@ -37,11 +37,6 @@ const authPluginCallback: FastifyPluginAsync = async (app) => {
             return
         }
 
-        // 2. Пропускаем публичные эндпоинты
-        if (request.url === '/health' || request.url.startsWith('/connections')) {
-            return
-        }
-
         const rawKey = request.headers['x-api-key'] || request.headers['authorization']
         if (!rawKey || typeof rawKey !== 'string') {
             return reply.code(401).send({
