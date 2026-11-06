@@ -1,5 +1,6 @@
 // src/app.ts
 import Fastify from 'fastify'
+import cors from '@fastify/cors'
 import { closeMongo, connectMongo } from './database/mongo.js'
 import { authPlugin } from './plugins/auth.js'
 import connectionRoutes from './routes/connections.js'
@@ -12,22 +13,23 @@ export async function createApp() {
         logger: true,
     })
 
+    // Разрешаем любые запросы с сайтов и любые заголовки (включая x-api-key)
+    await app.register(cors, {
+        origin: true,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key'],
+    })
+
     await connectMongo()
 
-    // Проверка здоровья
     app.get('/health', async () => ({
         status: 'ok',
         service: 'MoloFlow Gateway',
         timestamp: new Date().toISOString(),
     }))
 
-    // Роут подключения (публичный, выдает apiKey)
     await app.register(connectionRoutes)
-
-    // Плагин авторизации для всех защищенных API
     await app.register(authPlugin)
-
-    // Версионированные роуты данных
     await app.register(directoryRoutes)
     await app.register(workspaceRoutes)
     await app.register(molodbRoutes)

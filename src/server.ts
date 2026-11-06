@@ -2,29 +2,23 @@
 import { createApp } from './app.js'
 import { env } from './config/env.js'
 
-let appPromise: any = null
-
-async function getApp() {
-    if (!appPromise) {
-        appPromise = createApp().then(async (app) => {
-            await app.ready()
-            return app
-        })
-    }
-    return appPromise
-}
-
-// Запуск локально
-if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+async function start() {
     const app = await createApp()
+
+    // Render автоматически передает свой порт в process.env.PORT
+    const port = Number(process.env.PORT) || env.PORT
+    const host = '0.0.0.0' // Обязательно для внешних подключений!
+
     try {
         await app.listen({
-            port: env.PORT,
-            host: env.HOST,
+            port,
+            host,
         })
+
         console.log('--------------------------------')
-        console.log(' MoloFlow Gateway')
-        console.log(` http://localhost:${env.PORT}`)
+        console.log(' MoloFlow Gateway запущен')
+        console.log(` Порт: ${port}`)
+        console.log(` Хост: ${host}`)
         console.log('--------------------------------')
     } catch (error) {
         app.log.error(error)
@@ -33,8 +27,4 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
     }
 }
 
-// Экспорт для Vercel Serverless
-export default async function handler(req: any, res: any) {
-    const app = await getApp()
-    app.server.emit('request', req, res)
-}
+start()
