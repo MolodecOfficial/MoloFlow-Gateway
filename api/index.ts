@@ -1,5 +1,5 @@
 // api/index.ts
-import { createApp } from '../src/app'
+import { createApp } from '../src/app.js'
 
 let appPromise: any = null
 
