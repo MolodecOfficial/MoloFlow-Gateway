@@ -9,8 +9,11 @@ export async function createApp() {
         bodyLimit: 10 * 1024 * 1024,
     })
 
+    // Разрешаем CORS для публичных запросов
     await app.register(cors, {
-        origin: false,
+        origin: true,
+        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Molo-Key', 'X-Api-Key'],
     })
 
     await app.register(publishRoutes)
