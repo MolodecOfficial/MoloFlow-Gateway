@@ -2,6 +2,7 @@ import type {FastifyInstance} from 'fastify'
 import {getEndpoints} from '../database/mongo.js'
 import {authorizeEndpoint} from '../plugins/auth.js'
 
+
 export async function publicRoutes(app: FastifyInstance) {
     app.get('/api/v1/data/:endpointId', async (request, reply) => {
         const {endpointId} = request.params as {
