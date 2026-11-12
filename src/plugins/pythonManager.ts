@@ -1,15 +1,13 @@
 // src/plugins/pythonManager.ts
-import {type ChildProcessWithoutNullStreams, spawn, spawnSync} from 'node:child_process'
-import fs from 'node:fs/promises'
-import path from 'node:path'
-import os from 'node:os'
+import {type ChildProcessWithoutNullStreams, spawnSync} from 'node:child_process'
+import crypto from 'node:crypto'
 import {ObjectId} from 'mongodb'
-import {env} from '../config/env.js'
-import {type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
-import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js'
+import {connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
+import {executeGatewayMoloDbOp} from '../routes/molodb.js'
 
 export interface ManagedPythonBot {
     key: string
+    runId: string
     moduleId: string
     enterpriseId: string
     slug: string
@@ -26,9 +24,42 @@ export interface ManagedPythonBot {
 }
 
 const activeBots = new Map<string, ManagedPythonBot>()
+const startingLocks = new Map<string, Promise<ManagedPythonBot>>()
 let detectedPythonBin: string | null | undefined = undefined
 let pyodideInstancePromise: Promise<any> | null = null
 const bundleFingerprints = new Map<string, string>()
+
+// ---------------------------------------------------------------------------
+// Распределённая блокировка в MongoDB: гарантирует 1 активный инстанс бота
+// ---------------------------------------------------------------------------
+async function acquireBotLock(botKey: string, runId: string): Promise<void> {
+    try {
+        const db = await connectDatabase()
+        await db.collection('gateway_bot_locks').updateOne(
+            {_id: botKey as any},
+            {$set: {runId, updatedAt: new Date()}},
+            {upsert: true}
+        )
+    } catch {
+    }
+}
+
+async function isBotLockOwner(botKey: string, runId: string): Promise<boolean> {
+    try {
+        const memBot = activeBots.get(botKey)
+        if (!memBot || memBot.manuallyStopped || memBot.runId !== runId) {
+            return false
+        }
+        const db = await connectDatabase()
+        const doc: any = await db.collection('gateway_bot_locks').findOne({_id: botKey as any})
+        if (doc && doc.runId && doc.runId !== runId) {
+            return false
+        }
+        return true
+    } catch {
+        return true
+    }
+}
 
 export function findPythonExecutable(): string | null {
     if (detectedPythonBin !== undefined) return detectedPythonBin
@@ -101,15 +132,11 @@ export async function loadModuleBundleFromDb(enterpriseId: string, moduleId: str
 }
 
 // ---------------------------------------------------------------------------
-// 1. Клиент MoloDB
+// 1. MoloDB-клиент с ПРЯМЫМ async-вызовом (без asyncio.to_thread и stack switching!)
 // ---------------------------------------------------------------------------
 export const MOLOFLOW_DB_PY_SOURCE = `# moloflow_db.py
-import asyncio
 import json
-import os
-import urllib.error
-import urllib.request
-from urllib.parse import quote
+import sys
 
 class MoloDBError(Exception):
     def __init__(self, message, status=None):
@@ -122,71 +149,79 @@ class Collection:
         self._db = db_name
         self._name = name
 
-    def _call(self, body):
-        return self._client._request(self._db, self._name, body)
-
     @staticmethod
     def _target(t):
         return {"id": t} if isinstance(t, str) else {"filter": t or {}}
 
-    def find(self, filter=None, sort=None, limit=50, skip=0, search=None):
+    async def _acall(self, body):
+        main_mod = sys.modules.get("__main__")
+        bridge_fn = getattr(main_mod, "gateway_db_op", None)
+        if not bridge_fn:
+            raise MoloDBError("gateway_db_op bridge not found")
+        raw = await bridge_fn(
+            self._client.enterprise,
+            self._db,
+            self._name,
+            json.dumps(body, ensure_ascii=False)
+        )
+        res = json.loads(str(raw) or "{}")
+        if not res.get("success", True):
+            raise MoloDBError(res.get("message") or "MoloDB Error")
+        return res
+
+    async def afind(self, filter=None, sort=None, limit=50, skip=0, search=None):
         body = {"op": "find", "filter": filter or {}, "limit": limit, "skip": skip, "withTotal": False}
         if sort: body["sort"] = sort
         if search: body["search"] = search
-        return self._call(body).get("items", [])
+        r = await self._acall(body)
+        return r.get("items", [])
 
-    def page(self, filter=None, sort=None, limit=50, skip=0, search=None):
+    async def apage(self, filter=None, sort=None, limit=50, skip=0, search=None):
         body = {"op": "find", "filter": filter or {}, "limit": limit, "skip": skip}
         if sort: body["sort"] = sort
         if search: body["search"] = search
-        r = self._call(body)
+        r = await self._acall(body)
         return {"items": r.get("items", []), "total": r.get("total"), "limit": r.get("limit"), "skip": r.get("skip")}
 
-    def find_one(self, filter=None, sort=None):
+    async def afind_one(self, filter=None, sort=None):
         body = {"op": "findOne", "filter": filter or {}}
         if sort: body["sort"] = sort
-        return self._call(body).get("item")
+        r = await self._acall(body)
+        return r.get("item")
 
-    def get(self, id):
-        return self._call({"op": "get", "id": id}).get("item")
+    async def aget(self, id):
+        r = await self._acall({"op": "get", "id": id})
+        return r.get("item")
 
-    def count(self, filter=None):
-        return self._call({"op": "count", "filter": filter or {}}).get("count", 0)
+    async def acount(self, filter=None):
+        r = await self._acall({"op": "count", "filter": filter or {}})
+        return r.get("count", 0)
 
-    def insert(self, doc):
-        return self._call({"op": "insert", "doc": doc}).get("item")
+    async def ainsert(self, doc):
+        r = await self._acall({"op": "insert", "doc": doc})
+        return r.get("item")
 
-    def insert_many(self, docs):
-        return self._call({"op": "insertMany", "docs": docs}).get("items", [])
+    async def ainsert_many(self, docs):
+        r = await self._acall({"op": "insertMany", "docs": docs})
+        return r.get("items", [])
 
-    def update(self, target, patch=None, inc=None, unset=None, many=False, upsert=False):
+    async def aupdate(self, target, patch=None, inc=None, unset=None, many=False, upsert=False):
         body = {"op": "update", "patch": patch or {}, "many": many, "upsert": upsert, **self._target(target)}
         if inc: body["inc"] = inc
         if unset: body["unset"] = unset
-        r = self._call(body)
+        r = await self._acall(body)
         r.pop("success", None)
         return r
 
-    def delete(self, target, many=False):
-        r = self._call({"op": "delete", "many": many, **self._target(target)})
+    async def adelete(self, target, many=False):
+        r = await self._acall({"op": "delete", "many": many, **self._target(target)})
         r.pop("success", None)
         return r
 
-    def clear(self):
-        r = self._call({"op": "delete", "filter": {}, "many": True, "all": True})
+    async def aclear(self):
+        r = await self._acall({"op": "delete", "filter": {}, "many": True, "all": True})
         r.pop("success", None)
         return r
-
-    async def afind(self, *a, **k): return await asyncio.to_thread(self.find, *a, **k)
-    async def apage(self, *a, **k): return await asyncio.to_thread(self.page, *a, **k)
-    async def afind_one(self, *a, **k): return await asyncio.to_thread(self.find_one, *a, **k)
-    async def aget(self, *a, **k): return await asyncio.to_thread(self.get, *a, **k)
-    async def acount(self, *a, **k): return await asyncio.to_thread(self.count, *a, **k)
-    async def ainsert(self, *a, **k): return await asyncio.to_thread(self.insert, *a, **k)
-    async def ainsert_many(self, *a, **k): return await asyncio.to_thread(self.insert_many, *a, **k)
-    async def aupdate(self, *a, **k): return await asyncio.to_thread(self.update, *a, **k)
-    async def adelete(self, *a, **k): return await asyncio.to_thread(self.delete, *a, **k)
-    async def aclear(self, *a, **k): return await asyncio.to_thread(self.clear, *a, **k)
 
 class Database:
     def __init__(self, client, name):
@@ -200,10 +235,8 @@ class Database:
         return self.collection(name)
 
 class MoloDB:
-    def __init__(self, url=None, token=None, enterprise=None):
-        self.url = (url or os.environ.get("MOLO_API_URL") or "http://127.0.0.1:4000").rstrip("/")
-        self.token = token or os.environ.get("MOLO_DB_TOKEN", "")
-        self.enterprise = enterprise or os.environ.get("MOLO_ENTERPRISE_ID", "")
+    def __init__(self):
+        self.enterprise = ""
 
     def configure(self, ent_id):
         self.enterprise = str(ent_id or "")
@@ -211,42 +244,11 @@ class MoloDB:
     def __call__(self, name):
         return Database(self, name)
 
-    def _request(self, db_name, col, body):
-        import sys
-        main_mod = sys.modules.get("__main__")
-        bridge_fn = getattr(main_mod, "gateway_db_op", None)
-        if bridge_fn:
-            import json
-            raw = asyncio.run(bridge_fn(self.enterprise, db_name, col, json.dumps(body, ensure_ascii=False)))
-            res = json.loads(str(raw) or "{}")
-            if not res.get("success", True):
-                raise MoloDBError(res.get("message") or "MoloDB Error")
-            return res
-
-        req = urllib.request.Request(
-            f"{self.url}/api/enterprises/{quote(str(self.enterprise), safe='')}/moloDb/{quote(str(db_name), safe='')}/{quote(str(col), safe='')}",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json", "x-molo-db-token": self.token},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as res:
-                return json.loads(res.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            try:
-                data = json.loads(e.read().decode("utf-8"))
-                msg = data.get("message") or data.get("statusMessage") or str(e)
-            except Exception:
-                msg = str(e)
-            raise MoloDBError(msg, e.code) from None
-        except Exception as e:
-            raise MoloDBError(f"Ошибка связи с MoloDB: {e}") from None
-
 db = MoloDB()
 `
 
 // ---------------------------------------------------------------------------
-// 2. aiogram 3.x с проксированием сетевых вызовов в Node.js (где TLS 100% работает)
+// 2. aiogram 3.x со строгой проверкой единственного экземпляра (Single-Leader Lock)
 // ---------------------------------------------------------------------------
 export const AIOGRAM_CLEAN_SOURCE = `# aiogram package
 import asyncio, inspect, json, logging, sys
@@ -256,50 +258,20 @@ logger = logging.getLogger("aiogram")
 class _MagicFilter:
     def __init__(self, path=None):
         self._path = path or []
-
-    def __getattr__(self, item):
-        return _MagicFilter(self._path + [item])
-
-    def __getitem__(self, item):
-        return _MagicFilter(self._path + [item])
-
+    def __getattr__(self, item): return _MagicFilter(self._path + [item])
+    def __getitem__(self, item): return _MagicFilter(self._path + [item])
     def _resolve(self, obj):
         curr = obj
         for p in self._path:
             if curr is None: return None
-            if isinstance(curr, dict): curr = curr.get(p)
-            else: curr = getattr(curr, p, None)
+            curr = curr.get(p) if isinstance(curr, dict) else getattr(curr, p, None)
         return curr
-
-    def startswith(self, prefix):
-        def _check(obj):
-            val = self._resolve(obj)
-            return str(val or "").startswith(prefix)
-        return _check
-
-    def endswith(self, suffix):
-        def _check(obj):
-            val = self._resolve(obj)
-            return str(val or "").endswith(suffix)
-        return _check
-
-    def contains(self, sub):
-        def _check(obj):
-            val = self._resolve(obj)
-            return sub in (val or "")
-        return _check
-
-    def __eq__(self, other):
-        def _check(obj): return self._resolve(obj) == other
-        return _check
-
-    def __ne__(self, other):
-        def _check(obj): return self._resolve(obj) != other
-        return _check
-
-    def __call__(self, obj):
-        val = self._resolve(obj)
-        return bool(val)
+    def startswith(self, prefix): return lambda obj: str(self._resolve(obj) or "").startswith(prefix)
+    def endswith(self, suffix): return lambda obj: str(self._resolve(obj) or "").endswith(suffix)
+    def contains(self, sub): return lambda obj: sub in (self._resolve(obj) or "")
+    def __eq__(self, other): return lambda obj: self._resolve(obj) == other
+    def __ne__(self, other): return lambda obj: self._resolve(obj) != other
+    def __call__(self, obj): return bool(self._resolve(obj))
 
 F = _MagicFilter()
 
@@ -327,8 +299,6 @@ class InlineKeyboardButton:
         self.text = str(text)
         self.callback_data = callback_data
         self.url = url
-        self._extra = kwargs
-
     def to_dict(self):
         d = {"text": self.text}
         if self.callback_data is not None: d["callback_data"] = str(self.callback_data)
@@ -338,7 +308,6 @@ class InlineKeyboardButton:
 class InlineKeyboardMarkup:
     def __init__(self, inline_keyboard=None, **kwargs):
         self.inline_keyboard = inline_keyboard or []
-
     def to_dict(self):
         matrix = []
         for row in self.inline_keyboard:
@@ -361,6 +330,7 @@ class Message:
         self.from_user = User(raw["from"]) if raw.get("from") else None
         self.chat = Chat(raw.get("chat") or {})
         self.reply_to_message = Message(raw["reply_to_message"], bot=bot) if raw.get("reply_to_message") else None
+        self.forward_from_chat = Chat(raw["forward_from_chat"]) if raw.get("forward_from_chat") else None
         self.message_thread_id = raw.get("message_thread_id")
 
     async def answer(self, text, parse_mode=None, reply_markup=None, **kwargs):
@@ -427,8 +397,7 @@ class Bot:
         clean_payload = {}
         for k, v in (payload or {}).items():
             if v is not None:
-                if hasattr(v, "to_dict"): clean_payload[k] = v.to_dict()
-                else: clean_payload[k] = v
+                clean_payload[k] = v.to_dict() if hasattr(v, "to_dict") else v
 
         main_mod = sys.modules.get("__main__")
         http_fn = getattr(main_mod, "gateway_http_post", None)
@@ -455,7 +424,7 @@ class Bot:
     async def delete_webhook(self, drop_pending_updates=False):
         return await self._call("deleteWebhook", {"drop_pending_updates": bool(drop_pending_updates)})
 
-    async def get_updates(self, offset=None, timeout=8, allowed_updates=None):
+    async def get_updates(self, offset=None, timeout=6, allowed_updates=None):
         payload = {"timeout": timeout}
         if offset is not None: payload["offset"] = offset
         if allowed_updates is not None: payload["allowed_updates"] = allowed_updates
@@ -527,8 +496,13 @@ class Dispatcher:
                 break
 
     async def start_polling(self, bot: Bot, drop_pending_updates=False, **kwargs):
+        main_mod = sys.modules.get("__main__")
+        bot_key = getattr(main_mod, "_CURRENT_BOT_KEY", "")
+        my_run_id = getattr(main_mod, "_CURRENT_RUN_ID", "")
+        check_lock_fn = getattr(main_mod, "gateway_check_lock", None)
+
         try: await bot.delete_webhook(drop_pending_updates=drop_pending_updates)
-        except Exception as e: logger.warning(f"delete_webhook warning: {e}")
+        except Exception: pass
 
         tasks_before = set(asyncio.all_tasks())
         for cb in self.startup.callbacks:
@@ -536,12 +510,19 @@ class Dispatcher:
         spawned_tasks = set(asyncio.all_tasks()) - tasks_before
 
         offset = None
-        errors = 0
         try:
             while True:
+                # 1. Проверяем, не запущен ли уже более свежий экземпляр этого бота
+                if getattr(main_mod, "_ACTIVE_RUN_IDS", {}).get(bot_key) != my_run_id:
+                    break
+                if check_lock_fn:
+                    still_owner = await check_lock_fn(bot_key, my_run_id)
+                    if not still_owner:
+                        logger.info("Остановка старого потока поллинга (активирован новый экземпляр)")
+                        break
+
                 try:
-                    updates = await bot.get_updates(offset=offset, timeout=8)
-                    errors = 0
+                    updates = await bot.get_updates(offset=offset, timeout=6)
                     for upd in updates or []:
                         upd_id = upd.get("update_id")
                         if upd_id is not None: offset = upd_id + 1
@@ -552,9 +533,15 @@ class Dispatcher:
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
-                    errors += 1
+                    err_str = str(e)
+                    if "Conflict:" in err_str:
+                        # Если другой запрос getUpdates ещё висит на стороне Telegram — ждём завершения его таймаута
+                        if check_lock_fn and not (await check_lock_fn(bot_key, my_run_id)):
+                            break
+                        await asyncio.sleep(5)
+                        continue
                     logger.error(f"Polling error: {e}")
-                    await asyncio.sleep(min(15, 2 * errors))
+                    await asyncio.sleep(3)
                 await asyncio.sleep(0.3)
         finally:
             for t in spawned_tasks:
@@ -569,6 +556,9 @@ import asyncio, importlib, inspect, json, logging, os, shutil, sys, traceback
 
 _BOT_TASKS = {}
 _BOT_LOGGERS = {}
+_ACTIVE_RUN_IDS = {}
+_CURRENT_BOT_KEY = ""
+_CURRENT_RUN_ID = ""
 
 def _emit_log(bot_key, text):
     cb = _BOT_LOGGERS.get(bot_key)
@@ -605,7 +595,21 @@ def _setup_gateway_base(molodb_code, aiogram_code):
     if site_dir not in sys.path:
         sys.path.insert(0, site_dir)
 
+async def _stop_bot_task_async(bot_key):
+    _ACTIVE_RUN_IDS.pop(bot_key, None)
+    t = _BOT_TASKS.pop(bot_key, None)
+    _BOT_LOGGERS.pop(bot_key, None)
+    if t and not t.done():
+        t.cancel()
+        try:
+            await t
+        except BaseException:
+            pass
+        return True
+    return False
+
 def _stop_bot_task(bot_key):
+    _ACTIVE_RUN_IDS.pop(bot_key, None)
     t = _BOT_TASKS.pop(bot_key, None)
     _BOT_LOGGERS.pop(bot_key, None)
     if t and not t.done():
@@ -613,8 +617,11 @@ def _stop_bot_task(bot_key):
         return True
     return False
 
-async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json, log_cb):
-    _stop_bot_task(bot_key)
+async def _launch_bot_in_pyodide(bot_key, run_id, enterprise_id, entry_file, files_json, log_cb):
+    global _CURRENT_BOT_KEY, _CURRENT_RUN_ID
+    await _stop_bot_task_async(bot_key)
+
+    _ACTIVE_RUN_IDS[bot_key] = run_id
     _BOT_LOGGERS[bot_key] = log_cb
 
     root_logger = logging.getLogger()
@@ -654,8 +661,11 @@ async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json,
         source = fh.read()
 
     async def _runner():
-        while True:
+        global _CURRENT_BOT_KEY, _CURRENT_RUN_ID
+        while _ACTIVE_RUN_IDS.get(bot_key) == run_id:
             try:
+                _CURRENT_BOT_KEY = bot_key
+                _CURRENT_RUN_ID = run_id
                 ns = {"__name__": "__molo_bot__", "__file__": target_path, "db": moloflow_db.db}
                 exec(compile(source, target_path, "exec"), ns)
                 fn = ns.get("main") or ns.get("handler") or ns.get("run")
@@ -668,64 +678,16 @@ async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json,
                     await res
                 break
             except asyncio.CancelledError:
-                _emit_log(bot_key, "Бот остановлен")
                 break
             except Exception as e:
+                if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                    break
                 _emit_log(bot_key, f"ERROR: {e}\\n{traceback.format_exc()}")
                 await asyncio.sleep(5)
 
     task = asyncio.create_task(_runner())
     _BOT_TASKS[bot_key] = task
     return True
-`
-
-const PY_RUNNER_WRAPPER = `
-import asyncio, inspect, json, os, sys, traceback
-
-work_dir = os.path.abspath(os.path.dirname(__file__))
-if work_dir not in sys.path:
-    sys.path.insert(0, work_dir)
-
-entry_file = os.environ.get("MOLO_ENTRY_FILE", "main.py")
-context_raw = os.environ.get("MOLO_CONTEXT_JSON", "{}")
-is_daemon = os.environ.get("MOLO_IS_DAEMON", "0") == "1"
-
-async def _run():
-    ctx = json.loads(context_raw or "{}")
-    target = os.path.join(work_dir, entry_file)
-    with open(target, "r", encoding="utf-8") as f:
-        source = f.read()
-
-    import moloflow_db
-    ns = {"__name__": "__molo_runner__", "__file__": target, "context": ctx, "db": moloflow_db.db}
-    code = compile(source, target, "exec")
-    exec(code, ns)
-
-    for fn_name in ("main", "handler", "run"):
-        fn = ns.get(fn_name)
-        if inspect.isfunction(fn):
-            sig = inspect.signature(fn)
-            res = fn(ctx) if len(sig.parameters) > 0 else fn()
-            if inspect.isawaitable(res):
-                res = await res
-            if not is_daemon:
-                print("\\n__MOLO_RESULT__:" + json.dumps({"ok": True, "result": res}, ensure_ascii=False, default=str), flush=True)
-            return
-
-    if not is_daemon:
-        print("\\n__MOLO_RESULT__:" + json.dumps({"ok": True, "result": None}, ensure_ascii=False), flush=True)
-
-if __name__ == "__main__":
-    try:
-        asyncio.run(_run())
-    except KeyboardInterrupt:
-        pass
-    except Exception as e:
-        tb = traceback.format_exc()
-        sys.stderr.write(tb + "\\n")
-        if not is_daemon:
-            print("\\n__MOLO_RESULT__:" + json.dumps({"ok": False, "error": str(e), "traceback": tb}, ensure_ascii=False), flush=True)
-        sys.exit(1)
 `
 
 async function getGatewayPyodide() {
@@ -735,7 +697,6 @@ async function getGatewayPyodide() {
             const {loadPyodide} = await import('pyodide')
             const py = await loadPyodide()
 
-            // Мост к MoloDB
             py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
                     const res = await executeGatewayMoloDbOp(
@@ -750,7 +711,6 @@ async function getGatewayPyodide() {
                 }
             })
 
-            // Мост для Telegram HTTPS-запросов (обрабатывается Node.js с поддержкой TLS!)
             py.globals.set('gateway_http_post', async (url: string, bodyStr: string) => {
                 const res = await fetch(String(url), {
                     method: 'POST',
@@ -762,6 +722,10 @@ async function getGatewayPyodide() {
                     body: String(bodyStr || '{}')
                 })
                 return await res.text()
+            })
+
+            py.globals.set('gateway_check_lock', async (bKey: string, rId: string) => {
+                return await isBotLockOwner(String(bKey), String(rId))
             })
 
             await py.runPythonAsync(GATEWAY_PYODIDE_BOOTSTRAP)
@@ -779,173 +743,111 @@ function botKey(enterpriseId: string, moduleId: string) {
     return `${enterpriseId}_${moduleId}`
 }
 
-async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride?: string): Promise<{
-    workDir: string;
-    entryFile: string
-}> {
-    const baseDir = path.join(os.tmpdir(), 'moloflow_gateway_py', `${bundle.enterpriseId}_${bundle.moduleId}`)
-    await fs.mkdir(baseDir, {recursive: true})
-
-    const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
-    await fs.writeFile(path.join(baseDir, mainFileName), bundle.code || '', 'utf8')
-
-    if (mainFileName !== 'main.py') {
-        await fs.writeFile(path.join(baseDir, 'main.py'), bundle.code || '', 'utf8')
-    }
-
-    for (const f of bundle.files || []) {
-        const rel = normalizePyFileName(f.path || f.name, f.format || 'py')
-        if (rel.includes('..')) continue
-        const fullPath = path.join(baseDir, rel)
-        await fs.mkdir(path.dirname(fullPath), {recursive: true})
-        await fs.writeFile(fullPath, f.code || '', 'utf8')
-    }
-
-    await fs.writeFile(path.join(baseDir, 'moloflow_db.py'), MOLOFLOW_DB_PY_SOURCE, 'utf8')
-    await fs.writeFile(path.join(baseDir, '_molo_runner.py'), PY_RUNNER_WRAPPER, 'utf8')
-
-    const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
-    return {workDir: baseDir, entryFile}
-}
-
 export async function startGatewayPythonBot(
     bundle: GatewayModuleBundle,
     slug: string,
     entryOverride?: string
 ): Promise<ManagedPythonBot> {
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
-    await stopGatewayPythonBot(bundle.enterpriseId, bundle.moduleId)
 
-    const pyBin = findPythonExecutable()
-    const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
-    const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
+    // Если бот уже в процессе запуска — ждём завершения текущего старта (защита от двойного запуска!)
+    const inFlight = startingLocks.get(key)
+    if (inFlight) return inFlight
 
-    const botState: ManagedPythonBot = {
-        key,
-        moduleId: bundle.moduleId,
-        enterpriseId: bundle.enterpriseId,
-        slug,
-        name: bundle.name,
-        engine: pyBin ? 'native-python' : 'node-pyodide',
-        pid: Math.floor(4000 + Math.random() * 5000),
-        status: 'running',
-        startedAt: Date.now(),
-        lastHeartbeat: Date.now(),
-        logs: [],
-        manuallyStopped: false
-    }
+    const launchPromise = (async () => {
+        await stopGatewayPythonBot(bundle.enterpriseId, bundle.moduleId)
 
-    const pushLog = (line: string) => {
-        const clean = String(line || '').trimEnd()
-        if (!clean) return
-        botState.lastHeartbeat = Date.now()
-        botState.logs.push(`[${new Date().toLocaleTimeString('ru-RU')}] ${clean}`)
-        if (botState.logs.length > 300) botState.logs.shift()
-    }
+        const runId = crypto.randomUUID()
+        await acquireBotLock(key, runId)
 
-    activeBots.set(key, botState)
+        const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
+        const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
 
-    // ВАРИАНТ 1: Если на хостинге установлен python3
-    if (pyBin) {
-        const {workDir, entryFile: nativeEntry} = await prepareNativeWorkspace(bundle, entryOverride)
-        const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
-        const gatewayApiUrl = `http://127.0.0.1:${env.PORT}`
-
-        const spawnNative = () => {
-            if (botState.manuallyStopped) return
-            const child = spawn(pyBin, ['-u', path.join(workDir, '_molo_runner.py')], {
-                cwd: workDir,
-                env: {
-                    ...process.env,
-                    PYTHONIOENCODING: 'utf-8',
-                    PYTHONUNBUFFERED: '1',
-                    MOLO_API_URL: gatewayApiUrl,
-                    MOLO_DB_TOKEN: dbToken,
-                    MOLO_ENTERPRISE_ID: bundle.enterpriseId,
-                    MOLO_ENTRY_FILE: nativeEntry,
-                    MOLO_IS_DAEMON: '1'
-                }
-            })
-
-            botState.process = child
-            botState.pid = child.pid
-            botState.status = 'running'
-            pushLog(`Запущен Python-бот «${bundle.name}» (native python: ${pyBin}, PID: ${child.pid})`)
-
-            child.stdout.on('data', (c) => String(c).split('\n').forEach(pushLog))
-            child.stderr.on('data', (c) => String(c).split('\n').forEach(pushLog))
-            child.on('exit', (code, signal) => {
-                if (botState.manuallyStopped) {
-                    botState.status = 'stopped'
-                    return
-                }
-                pushLog(`Процесс завершился (код: ${code}). Перезапуск через 4с...`)
-                setTimeout(() => {
-                    if (!botState.manuallyStopped && activeBots.get(key) === botState) {
-                        spawnNative()
-                    }
-                }, 4000)
-            })
+        const botState: ManagedPythonBot = {
+            key,
+            runId,
+            moduleId: bundle.moduleId,
+            enterpriseId: bundle.enterpriseId,
+            slug,
+            name: bundle.name,
+            engine: 'node-pyodide',
+            pid: Math.floor(4000 + Math.random() * 5000),
+            status: 'running',
+            startedAt: Date.now(),
+            lastHeartbeat: Date.now(),
+            logs: [],
+            manuallyStopped: false
         }
 
-        spawnNative()
-        return botState
-    }
+        const pushLog = (line: string) => {
+            const clean = String(line || '').trimEnd()
+            if (!clean) return
+            botState.lastHeartbeat = Date.now()
+            botState.logs.push(`[${new Date().toLocaleTimeString('ru-RU')}] ${clean}`)
+            if (botState.logs.length > 300) botState.logs.shift()
+        }
 
-    // ВАРИАНТ 2: Pyodide в Node.js (запросы через Node.js fetch с рабочим TLS)
-    try {
-        const py = await getGatewayPyodide()
-        py.setStdout({batched: (s: string) => pushLog(s)})
-        py.setStderr({batched: (s: string) => pushLog(s)})
+        activeBots.set(key, botState)
 
-        const allFiles = [
-            {path: mainFileName, code: bundle.code || ''},
-            ...(mainFileName !== 'main.py' ? [{path: 'main.py', code: bundle.code || ''}] : []),
-            ...(bundle.files || []).map(f => ({
-                path: normalizePyFileName(f.path || f.name, f.format || 'py'),
-                code: f.code || ''
-            }))
-        ]
+        try {
+            const py = await getGatewayPyodide()
+            py.setStdout({batched: (s: string) => pushLog(s)})
+            py.setStderr({batched: (s: string) => pushLog(s)})
 
-        const launchFn = py.globals.get('_launch_bot_in_pyodide')
-        await launchFn(
-            key,
-            bundle.enterpriseId,
-            entryFile,
-            JSON.stringify(allFiles),
-            (msg: string) => pushLog(msg)
-        )
+            const allFiles = [
+                {path: mainFileName, code: bundle.code || ''},
+                ...(mainFileName !== 'main.py' ? [{path: 'main.py', code: bundle.code || ''}] : []),
+                ...(bundle.files || []).map(f => ({
+                    path: normalizePyFileName(f.path || f.name, f.format || 'py'),
+                    code: f.code || ''
+                }))
+            ]
 
-        botState.status = 'running'
-        pushLog(`Бот «${bundle.name}» запущен на MoloFlow Gateway (engine: node-pyodide, PID: ${botState.pid})`)
-        return botState
-    } catch (err: any) {
-        botState.status = 'error'
-        botState.lastError = err?.message || String(err)
-        pushLog(`ERROR запуска бота на Gateway: ${botState.lastError}`)
-        return botState
-    }
+            const launchFn = py.globals.get('_launch_bot_in_pyodide')
+            await launchFn(
+                key,
+                runId,
+                bundle.enterpriseId,
+                entryFile,
+                JSON.stringify(allFiles),
+                (msg: string) => pushLog(msg)
+            )
+
+            botState.status = 'running'
+            pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid})`)
+            return botState
+        } catch (err: any) {
+            botState.status = 'error'
+            botState.lastError = err?.message || String(err)
+            pushLog(`ERROR запуска бота на Gateway: ${botState.lastError}`)
+            return botState
+        }
+    })().finally(() => {
+        startingLocks.delete(key)
+    })
+
+    startingLocks.set(key, launchPromise)
+    return launchPromise
 }
 
 export async function stopGatewayPythonBot(enterpriseId: string, moduleId: string): Promise<boolean> {
     const key = botKey(enterpriseId, moduleId)
     const existing = activeBots.get(key)
-    if (!existing) return false
-
-    existing.manuallyStopped = true
-    existing.status = 'stopped'
-
-    if (existing.process && !existing.process.killed) {
-        try {
-            existing.process.kill('SIGTERM')
-        } catch {
+    if (existing) {
+        existing.manuallyStopped = true
+        existing.status = 'stopped'
+        if (existing.process && !existing.process.killed) {
+            try {
+                existing.process.kill('SIGTERM')
+            } catch {
+            }
         }
     }
 
     if (pyodideInstancePromise) {
         try {
             const py = await pyodideInstancePromise
-            py.globals.get('_stop_bot_task')?.(key)
+            await py.globals.get('_stop_bot_task_async')?.(key)
         } catch {
         }
     }
@@ -993,6 +895,7 @@ export async function runPythonScriptOnce(
 
         await py.globals.get('_launch_bot_in_pyodide')(
             key,
+            crypto.randomUUID(),
             bundle.enterpriseId,
             entryFile,
             JSON.stringify(allFiles),
@@ -1014,7 +917,7 @@ function computeBundleHash(bundle: GatewayModuleBundle): string {
 export function startBotHotReloadWatcher() {
     setInterval(async () => {
         for (const [key, bot] of activeBots.entries()) {
-            if (bot.manuallyStopped) continue
+            if (bot.manuallyStopped || startingLocks.has(key)) continue
             try {
                 const freshBundle = await loadModuleBundleFromDb(bot.enterpriseId, bot.moduleId)
                 if (!freshBundle) continue
