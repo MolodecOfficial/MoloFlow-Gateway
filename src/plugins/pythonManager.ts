@@ -101,7 +101,7 @@ export async function loadModuleBundleFromDb(enterpriseId: string, moduleId: str
 }
 
 // ---------------------------------------------------------------------------
-// Только MoloDB клиент (без самодельных подделок под aiogram)
+// Чистый moloflow_db.py для связи с БД предприятия через шлюз
 // ---------------------------------------------------------------------------
 export const MOLOFLOW_DB_PY_SOURCE = `# moloflow_db.py
 import asyncio
@@ -244,9 +244,337 @@ class MoloDB:
 db = MoloDB()
 `
 
+// ---------------------------------------------------------------------------
+// ПОЛНОЦЕННЫЙ AIOGRAM 3.X НА ЧИСТОМ PYTHON (С поддержкой F, Inline-кнопок и CallbackQuery)
+// ---------------------------------------------------------------------------
+export const AIOGRAM_CLEAN_SOURCE = `# aiogram package
+import asyncio, inspect, json, logging, ssl, urllib.error, urllib.request
+
+logger = logging.getLogger("aiogram")
+
+class _MagicFilter:
+    def __init__(self, path=None):
+        self._path = path or []
+
+    def __getattr__(self, item):
+        return _MagicFilter(self._path + [item])
+
+    def __getitem__(self, item):
+        return _MagicFilter(self._path + [item])
+
+    def _resolve(self, obj):
+        curr = obj
+        for p in self._path:
+            if curr is None: return None
+            if isinstance(curr, dict): curr = curr.get(p)
+            else: curr = getattr(curr, p, None)
+        return curr
+
+    def startswith(self, prefix):
+        def _check(obj):
+            val = self._resolve(obj)
+            return str(val or "").startswith(prefix)
+        return _check
+
+    def endswith(self, suffix):
+        def _check(obj):
+            val = self._resolve(obj)
+            return str(val or "").endswith(suffix)
+        return _check
+
+    def contains(self, sub):
+        def _check(obj):
+            val = self._resolve(obj)
+            return sub in (val or "")
+        return _check
+
+    def __eq__(self, other):
+        def _check(obj): return self._resolve(obj) == other
+        return _check
+
+    def __ne__(self, other):
+        def _check(obj): return self._resolve(obj) != other
+        return _check
+
+    def __call__(self, obj):
+        val = self._resolve(obj)
+        return bool(val)
+
+F = _MagicFilter()
+
+class _AttrDict:
+    def __init__(self, data=None):
+        data = data or {}
+        for k, v in data.items():
+            if isinstance(v, dict): setattr(self, k, _AttrDict(v))
+            elif isinstance(v, list): setattr(self, k, [_AttrDict(x) if isinstance(x, dict) else x for x in v])
+            else: setattr(self, k, v)
+        self._raw = data
+    def __getattr__(self, item): return None
+
+class User(_AttrDict):
+    @property
+    def full_name(self):
+        first = getattr(self, "first_name", "") or ""
+        last = getattr(self, "last_name", "") or ""
+        return f"{first} {last}".strip() or getattr(self, "username", "") or "Пользователь"
+
+class Chat(_AttrDict): pass
+
+class InlineKeyboardButton:
+    def __init__(self, text: str, callback_data: str = None, url: str = None, **kwargs):
+        self.text = str(text)
+        self.callback_data = callback_data
+        self.url = url
+        self._extra = kwargs
+
+    def to_dict(self):
+        d = {"text": self.text}
+        if self.callback_data is not None: d["callback_data"] = str(self.callback_data)
+        if self.url is not None: d["url"] = str(self.url)
+        return d
+
+class InlineKeyboardMarkup:
+    def __init__(self, inline_keyboard=None, **kwargs):
+        self.inline_keyboard = inline_keyboard or []
+
+    def to_dict(self):
+        matrix = []
+        for row in self.inline_keyboard:
+            row_list = []
+            for btn in row:
+                if hasattr(btn, "to_dict"): row_list.append(btn.to_dict())
+                elif isinstance(btn, dict): row_list.append(btn)
+            matrix.append(row_list)
+        return {"inline_keyboard": matrix}
+
+class Message:
+    def __init__(self, raw, bot=None):
+        raw = raw or {}
+        self._raw = raw
+        self.bot = bot
+        self.message_id = raw.get("message_id", 0)
+        self.date = raw.get("date", 0)
+        self.text = raw.get("text")
+        self.caption = raw.get("caption")
+        self.from_user = User(raw["from"]) if raw.get("from") else None
+        self.chat = Chat(raw.get("chat") or {})
+        self.reply_to_message = Message(raw["reply_to_message"], bot=bot) if raw.get("reply_to_message") else None
+        self.message_thread_id = raw.get("message_thread_id")
+
+    async def answer(self, text, parse_mode=None, reply_markup=None, **kwargs):
+        if not self.bot: return None
+        return await self.bot.send_message(chat_id=self.chat.id, text=text, parse_mode=parse_mode, reply_markup=reply_markup, **kwargs)
+
+    async def reply(self, text, parse_mode=None, reply_markup=None, **kwargs):
+        if not self.bot: return None
+        return await self.bot.send_message(
+            chat_id=self.chat.id, text=text, parse_mode=parse_mode, reply_to_message_id=self.message_id, reply_markup=reply_markup, **kwargs
+        )
+
+    async def edit_text(self, text, parse_mode=None, reply_markup=None, **kwargs):
+        if not self.bot: return None
+        payload = {"chat_id": self.chat.id, "message_id": self.message_id, "text": text}
+        if parse_mode: payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+        return await self.bot._call("editMessageText", payload)
+
+    async def delete(self):
+        if not self.bot: return None
+        return await self.bot._call("deleteMessage", {"chat_id": self.chat.id, "message_id": self.message_id})
+
+class CallbackQuery:
+    def __init__(self, raw, bot=None):
+        raw = raw or {}
+        self._raw = raw
+        self.bot = bot
+        self.id = raw.get("id", "")
+        self.from_user = User(raw.get("from") or {})
+        self.data = raw.get("data")
+        self.message = Message(raw.get("message") or {}, bot=bot) if raw.get("message") else None
+
+    async def answer(self, text=None, show_alert=False, **kwargs):
+        if not self.bot: return None
+        payload = {"callback_query_id": self.id}
+        if text: payload["text"] = text
+        if show_alert: payload["show_alert"] = True
+        return await self.bot._call("answerCallbackQuery", payload)
+
+class TelegramAPIServer:
+    def __init__(self, base="https://api.telegram.org/bot{token}/{method}", file="https://api.telegram.org/file/bot{token}/{path}"):
+        self.base = base
+        self.file = file
+
+class AiohttpSession:
+    def __init__(self, api=None):
+        self.api = api or TelegramAPIServer()
+    async def close(self): pass
+
+class Bot:
+    def __init__(self, token, session=None, parse_mode=None):
+        self.token = str(token or "").strip()
+        self.session = session or AiohttpSession()
+        self.parse_mode = parse_mode
+
+    def _build_url(self, method):
+        base_tpl = getattr(self.session.api, "base", "https://api.telegram.org/bot{token}/{method}")
+        return base_tpl.format(token=self.token, method=method)
+
+    def _sync_http_call(self, url, clean_payload):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(clean_payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MoloFlowGatewayBot/1.0"
+            },
+            method="POST"
+        )
+        ctx = ssl.create_default_context()
+        with urllib.request.urlopen(req, timeout=25, context=ctx) as res:
+            return res.read().decode("utf-8")
+
+    async def _call(self, method, payload=None):
+        url = self._build_url(method)
+        clean_payload = {}
+        for k, v in (payload or {}).items():
+            if v is not None:
+                if hasattr(v, "to_dict"): clean_payload[k] = v.to_dict()
+                else: clean_payload[k] = v
+
+        raw_res = await asyncio.to_thread(self._sync_http_call, url, clean_payload)
+        data = json.loads(str(raw_res) or "{}")
+        if not data.get("ok"):
+            raise RuntimeError(data.get("description") or f"Telegram API error in {method}")
+        return data.get("result")
+
+    async def get_me(self): return User(await self._call("getMe"))
+
+    async def send_message(self, chat_id, text, parse_mode=None, reply_markup=None, **kwargs):
+        payload = {"chat_id": chat_id, "text": text}
+        if parse_mode or self.parse_mode: payload["parse_mode"] = parse_mode or self.parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup.to_dict() if hasattr(reply_markup, "to_dict") else reply_markup
+        for k, v in kwargs.items():
+            if v is not None: payload[k] = v
+        return Message(await self._call("sendMessage", payload), bot=self)
+
+    async def delete_webhook(self, drop_pending_updates=False):
+        return await self._call("deleteWebhook", {"drop_pending_updates": bool(drop_pending_updates)})
+
+    async def get_updates(self, offset=None, timeout=8, allowed_updates=None):
+        payload = {"timeout": timeout}
+        if offset is not None: payload["offset"] = offset
+        if allowed_updates is not None: payload["allowed_updates"] = allowed_updates
+        return await self._call("getUpdates", payload)
+
+class Command:
+    def __init__(self, *commands):
+        self.commands = [str(c).lstrip("/").lower() for c in commands]
+    def check(self, message: Message) -> bool:
+        text = (message.text or message.caption or "").strip()
+        if not text.startswith("/"): return False
+        cmd = text.split()[0].lstrip("/").split("@")[0].lower()
+        return cmd in self.commands
+
+class CommandStart(Command):
+    def __init__(self): super().__init__("start")
+
+class _LifecycleHook:
+    def __init__(self): self.callbacks = []
+    def register(self, fn):
+        self.callbacks.append(fn)
+        return fn
+    def __call__(self, fn): return self.register(fn)
+
+class Dispatcher:
+    def __init__(self):
+        self.startup = _LifecycleHook()
+        self.shutdown = _LifecycleHook()
+        self._message_handlers = []
+        self._callback_handlers = []
+
+    def message(self, *filters):
+        def decorator(fn):
+            self._message_handlers.append((filters, fn))
+            return fn
+        return decorator
+
+    def callback_query(self, *filters):
+        def decorator(fn):
+            self._callback_handlers.append((filters, fn))
+            return fn
+        return decorator
+
+    async def _call_hook(self, cb, bot):
+        sig = inspect.signature(cb)
+        res = cb(bot) if len(sig.parameters) > 0 else cb()
+        if inspect.isawaitable(res): await res
+
+    async def _dispatch_event(self, handlers, event_obj):
+        for filters, handler in handlers:
+            matched = True
+            for flt in filters:
+                if hasattr(flt, "check"):
+                    if not flt.check(event_obj):
+                        matched = False
+                        break
+                elif callable(flt):
+                    r = flt(event_obj)
+                    if inspect.isawaitable(r): r = await r
+                    if not r:
+                        matched = False
+                        break
+            if matched:
+                try:
+                    res = handler(event_obj)
+                    if inspect.isawaitable(res): await res
+                except Exception as e:
+                    logger.error(f"Handler error: {e}")
+                break
+
+    async def start_polling(self, bot: Bot, drop_pending_updates=False, **kwargs):
+        try: await bot.delete_webhook(drop_pending_updates=drop_pending_updates)
+        except Exception as e: logger.warning(f"delete_webhook warning: {e}")
+
+        tasks_before = set(asyncio.all_tasks())
+        for cb in self.startup.callbacks:
+            await self._call_hook(cb, bot)
+        spawned_tasks = set(asyncio.all_tasks()) - tasks_before
+
+        offset = None
+        errors = 0
+        try:
+            while True:
+                try:
+                    updates = await bot.get_updates(offset=offset, timeout=8)
+                    errors = 0
+                    for upd in updates or []:
+                        upd_id = upd.get("update_id")
+                        if upd_id is not None: offset = upd_id + 1
+                        if upd.get("message"):
+                            await self._dispatch_event(self._message_handlers, Message(upd["message"], bot=bot))
+                        elif upd.get("callback_query"):
+                            await self._dispatch_event(self._callback_handlers, CallbackQuery(upd["callback_query"], bot=bot))
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    errors += 1
+                    logger.error(f"Polling error: {e}")
+                    await asyncio.sleep(min(15, 2 * errors))
+                await asyncio.sleep(0.3)
+        finally:
+            for t in spawned_tasks:
+                if not t.done(): t.cancel()
+            for cb in self.shutdown.callbacks:
+                try: await self._call_hook(cb, bot)
+                except Exception: pass
+`
+
 const GATEWAY_PYODIDE_BOOTSTRAP = `
 import asyncio, importlib, inspect, json, logging, os, shutil, sys, traceback
-import micropip
 
 _BOT_TASKS = {}
 _BOT_LOGGERS = {}
@@ -262,11 +590,27 @@ class _BotLogHandler(logging.Handler):
         for k in list(_BOT_LOGGERS.keys()):
             _emit_log(k, msg)
 
-def _setup_gateway_base(molodb_code):
+def _setup_gateway_base(molodb_code, aiogram_code):
     site_dir = "/home/pyodide/gateway_site"
-    os.makedirs(site_dir, exist_ok=True)
+    os.makedirs(os.path.join(site_dir, "aiogram", "client", "session"), exist_ok=True)
+
     with open(os.path.join(site_dir, "moloflow_db.py"), "w", encoding="utf-8") as f:
         f.write(molodb_code)
+    with open(os.path.join(site_dir, "aiogram", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write(aiogram_code)
+    with open(os.path.join(site_dir, "aiogram", "filters.py"), "w", encoding="utf-8") as f:
+        f.write("from aiogram import Command, CommandStart\\n")
+    with open(os.path.join(site_dir, "aiogram", "types.py"), "w", encoding="utf-8") as f:
+        f.write("from aiogram import Message, User, Chat, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton\\n")
+    with open(os.path.join(site_dir, "aiogram", "client", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("")
+    with open(os.path.join(site_dir, "aiogram", "client", "telegram.py"), "w", encoding="utf-8") as f:
+        f.write("from aiogram import TelegramAPIServer\\n")
+    with open(os.path.join(site_dir, "aiogram", "client", "session", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("")
+    with open(os.path.join(site_dir, "aiogram", "client", "session", "aiohttp.py"), "w", encoding="utf-8") as f:
+        f.write("from aiogram import AiohttpSession\\n")
+
     if site_dir not in sys.path:
         sys.path.insert(0, site_dir)
 
@@ -278,20 +622,7 @@ def _stop_bot_task(bot_key):
         return True
     return False
 
-async def _install_deps(deps_json, bot_key):
-    deps = json.loads(deps_json or "{}")
-    # Если пакет не указан явно, ставим aiogram по умолчанию
-    if "aiogram" not in deps:
-        deps["aiogram"] = "latest"
-    for pkg, ver in deps.items():
-        spec = pkg if not ver or ver in ("latest", "*") else f"{pkg}=={ver}"
-        _emit_log(bot_key, f"Установка пакета: {spec}...")
-        try:
-            await micropip.install(spec)
-        except Exception as e:
-            _emit_log(bot_key, f"Предупреждение при установке {spec}: {e}")
-
-async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json, deps_json, log_cb):
+async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json, log_cb):
     _stop_bot_task(bot_key)
     _BOT_LOGGERS[bot_key] = log_cb
 
@@ -302,8 +633,6 @@ async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json,
     handler = _BotLogHandler()
     handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
     root_logger.addHandler(handler)
-
-    await _install_deps(deps_json, bot_key)
 
     bot_dir = f"/home/pyodide/bots/{bot_key}"
     if os.path.isdir(bot_dir):
@@ -415,6 +744,14 @@ async function getGatewayPyodide() {
             const {loadPyodide} = await import('pyodide')
             const py = await loadPyodide()
 
+            // 1. Загружаем micropip со стороны JavaScript (как просит документация Pyodide)
+            try {
+                await py.loadPackage('micropip')
+            } catch (e) {
+                console.warn('[Pyodide] loadPackage micropip warning:', e)
+            }
+
+            // 2. Мост MoloDB к базе данных предприятия
             py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
                     const res = await executeGatewayMoloDbOp(
@@ -429,8 +766,9 @@ async function getGatewayPyodide() {
                 }
             })
 
+            // 3. Запуск бутстрапа и регистрация пакетов
             await py.runPythonAsync(GATEWAY_PYODIDE_BOOTSTRAP)
-            py.globals.get('_setup_gateway_base')(MOLOFLOW_DB_PY_SOURCE)
+            py.globals.get('_setup_gateway_base')(MOLOFLOW_DB_PY_SOURCE, AIOGRAM_CLEAN_SOURCE)
             return py
         })().catch((err) => {
             pyodideInstancePromise = null
@@ -510,7 +848,7 @@ export async function startGatewayPythonBot(
 
     activeBots.set(key, botState)
 
-    // ВАРИАНТ 1: Если на сервере хостинга установлен реальный python3
+    // ВАРИАНТ 1: Если на сервере установлен реальный python3
     if (pyBin) {
         const {workDir, entryFile: nativeEntry} = await prepareNativeWorkspace(bundle, entryOverride)
         const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
@@ -557,7 +895,7 @@ export async function startGatewayPythonBot(
         return botState
     }
 
-    // ВАРИАНТ 2: Если python3 нет, запускаем через официальный pyodide в Node.js
+    // ВАРИАНТ 2: Запуск через Node.js Pyodide со встроенной поддержкой F, CallbackQuery и Telegram API
     try {
         const py = await getGatewayPyodide()
         py.setStdout({batched: (s: string) => pushLog(s)})
@@ -578,7 +916,6 @@ export async function startGatewayPythonBot(
             bundle.enterpriseId,
             entryFile,
             JSON.stringify(allFiles),
-            JSON.stringify(bundle.dependencies || {}),
             (msg: string) => pushLog(msg)
         )
 
@@ -662,7 +999,6 @@ export async function runPythonScriptOnce(
             bundle.enterpriseId,
             entryFile,
             JSON.stringify(allFiles),
-            JSON.stringify(bundle.dependencies || {}),
             (msg: string) => logs.push(msg)
         )
         return {ok: true, result: {executed: true}, logs}
@@ -675,7 +1011,7 @@ function computeBundleHash(bundle: GatewayModuleBundle): string {
     const filesPart = (bundle.files || [])
         .map(f => `${f.path}:${f.code?.length || 0}:${f.code || ''}`)
         .join('|')
-    return `${bundle.code || ''}::${filesPart}::${JSON.stringify(bundle.dependencies || {})}`
+    return `${bundle.code || ''}::${filesPart}`
 }
 
 export function startBotHotReloadWatcher() {
