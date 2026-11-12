@@ -11,5 +11,10 @@
       "src": "/(.*)",
       "dest": "src/serverless.ts"
     }
-  ]
+  ],
+  "functions": {
+    "src/serverless.ts": {
+      "maxDuration": 60
+    }
+  }
 }
