@@ -21,6 +21,8 @@ export interface ManagedPythonBot {
     manuallyStopped?: boolean
 }
 
+const bundleFingerprints = new Map<string, string>()
+
 const activeBots = new Map<string, ManagedPythonBot>()
 let detectedPythonBin: string | null | undefined = undefined
 let pyodideInstancePromise: Promise<any> | null = null
@@ -702,10 +704,47 @@ export async function initGatewayPythonBots() {
             if (!bundle || bundle.format !== 'py') continue
 
             if (ep.isBot || isBotPythonCode(bundle.code, bundle.files)) {
+                bundleFingerprints.set(`${ep.enterpriseId}_${ep.moduleId}`, computeBundleHash(bundle))
                 await startGatewayPythonBot(bundle, ep.slug, ep.file)
             }
         }
+        startBotHotReloadWatcher()
     } catch (err) {
         console.error('[Gateway Python Init Error]:', err)
     }
+}
+
+
+function computeBundleHash(bundle: GatewayModuleBundle): string {
+    const filesPart = (bundle.files || [])
+        .map(f => `${f.path}:${f.code?.length || 0}:${f.code || ''}`)
+        .join('|')
+    return `${bundle.code || ''}::${filesPart}`
+}
+
+export function startBotHotReloadWatcher() {
+    setInterval(async () => {
+        for (const [key, bot] of activeBots.entries()) {
+            if (bot.manuallyStopped) continue
+            try {
+                const freshBundle = await loadModuleBundleFromDb(bot.enterpriseId, bot.moduleId)
+                if (!freshBundle) continue
+
+                const freshHash = computeBundleHash(freshBundle)
+                const prevHash = bundleFingerprints.get(key)
+
+                if (!prevHash) {
+                    bundleFingerprints.set(key, freshHash)
+                    continue
+                }
+
+                if (freshHash !== prevHash) {
+                    bundleFingerprints.set(key, freshHash)
+                    console.log(`[Gateway Hot-Reload] Обнаружена новая версия модуля «${freshBundle.name}», перезапуск...`)
+                    await startGatewayPythonBot(freshBundle, bot.slug)
+                }
+            } catch {
+            }
+        }
+    }, 5000)
 }
