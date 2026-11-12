@@ -96,10 +96,10 @@ export async function loadModuleBundleFromDb(enterpriseId: string, moduleId: str
 }
 
 // ---------------------------------------------------------------------------
-// Код пакетов для Node.js Pyodide и Native Python на шлюзе
+// Код пакетов для Node.js Pyodide на шлюзе (без двойных подчеркиваний в мостах!)
 // ---------------------------------------------------------------------------
 const GATEWAY_PYODIDE_BOOTSTRAP = `
-import asyncio, inspect, json, logging, os, shutil, sys, traceback
+import asyncio, importlib, inspect, json, logging, os, shutil, sys, traceback
 
 _BOT_TASKS = {}
 _BOT_LOGGERS = {}
@@ -137,7 +137,8 @@ class Collection:
         return {"id": t} if isinstance(t, str) else {"filter": t or {}}
 
     async def _acall(self, body):
-        raw = await __main__.__gateway_db_op(self._client.enterprise_id, self._db, self._name, json.dumps(body, ensure_ascii=False))
+        bridge_fn = getattr(__main__, "gateway_db_op")
+        raw = await bridge_fn(self._client.enterprise_id, self._db, self._name, json.dumps(body, ensure_ascii=False))
         res = json.loads(str(raw) or "{}")
         if not res.get("success", True):
             raise MoloDBError(res.get("message") or "MoloDB Error")
@@ -278,7 +279,8 @@ class Bot:
 
     async def _call(self, method, payload=None):
         url = self._build_url(method)
-        raw_res = await __main__.__gateway_http_post(url, json.dumps(payload or {}, ensure_ascii=False))
+        http_fn = getattr(__main__, "gateway_http_post")
+        raw_res = await http_fn(url, json.dumps(payload or {}, ensure_ascii=False))
         data = json.loads(str(raw_res) or "{}")
         if not data.get("ok"):
             raise RuntimeError(data.get("description") or f"Telegram API error in {method}")
@@ -362,7 +364,7 @@ class Dispatcher:
 
     async def start_polling(self, bot: Bot, drop_pending_updates=False, **kwargs):
         try: await bot.delete_webhook(drop_pending_updates=drop_pending_updates)
-        except Exception: pass
+        except Exception as e: logger.warning(f"delete_webhook warning: {e}")
 
         tasks_before = set(asyncio.all_tasks())
         for cb in self.startup.callbacks:
@@ -454,9 +456,11 @@ async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json,
         sys.path.insert(0, bot_dir)
     os.chdir(bot_dir)
 
-    for mod_name in list(sys.modules.keys()):
-        if mod_name in ("config", "watcher", "main"):
+    for mod_name, mod_obj in list(sys.modules.items()):
+        mod_file = getattr(mod_obj, "__file__", "") or ""
+        if mod_name in ("config", "watcher", "main", "bot") or str(mod_file).startswith("/home/pyodide/bots/"):
             del sys.modules[mod_name]
+    importlib.invalidate_caches()
 
     import moloflow_db
     moloflow_db.db.configure(enterprise_id)
@@ -465,23 +469,26 @@ async def _launch_bot_in_pyodide(bot_key, enterprise_id, entry_file, files_json,
     with open(target_path, "r", encoding="utf-8") as fh:
         source = fh.read()
 
-    ns = {"__name__": "__molo_bot__", "__file__": target_path, "db": moloflow_db.db}
-    exec(compile(source, target_path, "exec"), ns)
-
-    fn = ns.get("main") or ns.get("handler") or ns.get("run")
-    if not fn:
-        raise RuntimeError("Функция main() не найдена в " + entry_file)
-
     async def _runner():
-        try:
-            sig = inspect.signature(fn)
-            res = fn({}) if len(sig.parameters) > 0 else fn()
-            if inspect.isawaitable(res):
-                await res
-        except asyncio.CancelledError:
-            _emit_log(bot_key, "Бот остановлен")
-        except Exception as e:
-            _emit_log(bot_key, f"ERROR: {e}\\n{traceback.format_exc()}")
+        while True:
+            try:
+                ns = {"__name__": "__molo_bot__", "__file__": target_path, "db": moloflow_db.db}
+                exec(compile(source, target_path, "exec"), ns)
+                fn = ns.get("main") or ns.get("handler") or ns.get("run")
+                if not fn:
+                    _emit_log(bot_key, "ERROR: Функция main() не найдена в " + entry_file)
+                    return
+                sig = inspect.signature(fn)
+                res = fn({}) if len(sig.parameters) > 0 else fn()
+                if inspect.isawaitable(res):
+                    await res
+                break
+            except asyncio.CancelledError:
+                _emit_log(bot_key, "Бот остановлен")
+                break
+            except Exception as e:
+                _emit_log(bot_key, f"ERROR: {e}\\n{traceback.format_exc()}")
+                await asyncio.sleep(5)
 
     task = asyncio.create_task(_runner())
     _BOT_TASKS[bot_key] = task
@@ -495,7 +502,8 @@ async function getGatewayPyodide() {
             const {loadPyodide} = await import('pyodide')
             const py = await loadPyodide()
 
-            py.globals.set('__gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
+            // Имена БЕЗ двойных подчёркиваний, чтобы Python не применял name mangling внутри классов!
+            py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
                     const res = await executeGatewayMoloDbOp(
                         String(enterpriseId),
@@ -509,7 +517,7 @@ async function getGatewayPyodide() {
                 }
             })
 
-            py.globals.set('__gateway_http_post', async (url: string, bodyStr: string) => {
+            py.globals.set('gateway_http_post', async (url: string, bodyStr: string) => {
                 const res = await fetch(String(url), {
                     method: 'POST',
                     headers: {
@@ -544,7 +552,6 @@ export async function startGatewayPythonBot(
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
     await stopGatewayPythonBot(bundle.enterpriseId, bundle.moduleId)
 
-    const pyBin = findPythonExecutable()
     const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
     const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
 
@@ -554,7 +561,7 @@ export async function startGatewayPythonBot(
         enterpriseId: bundle.enterpriseId,
         slug,
         name: bundle.name,
-        engine: pyBin ? 'native-python' : 'node-pyodide',
+        engine: 'node-pyodide',
         pid: Math.floor(4000 + Math.random() * 5000),
         status: 'running',
         startedAt: Date.now(),
@@ -573,7 +580,6 @@ export async function startGatewayPythonBot(
 
     activeBots.set(key, botState)
 
-    // Запуск через Pyodide внутри Node.js на Gateway (работает на любом хостинге!)
     try {
         const py = await getGatewayPyodide()
         py.setStdout({batched: (s: string) => pushLog(s)})
@@ -597,7 +603,6 @@ export async function startGatewayPythonBot(
             (msg: string) => pushLog(msg)
         )
 
-        botState.engine = 'node-pyodide'
         botState.status = 'running'
         pushLog(`Бот «${bundle.name}» запущен на MoloFlow Gateway (engine: node-pyodide, PID: ${botState.pid})`)
         return botState
