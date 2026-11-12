@@ -1,25 +1,30 @@
-
 import dotenv from 'dotenv'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { z } from 'zod'
+import {fileURLToPath} from 'node:url'
+import {z} from 'zod'
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url))
 
-// src/config/env.ts → корень проекта
+// src/config/env.ts -> корень проекта
 const envPath = path.resolve(currentDir, '../../.env')
 
-const dotenvResult = dotenv.config({ path: envPath })
+const loaded = dotenv.config({
+    path: envPath,
+    override: false,
+})
 
-if (dotenvResult.error) {
-    console.error('Не удалось загрузить .env:', dotenvResult.error.message)
+console.log('ENV PATH:', envPath)
+console.log('ENV LOADED:', !loaded.error)
+
+if (loaded.error) {
+    console.error('ENV LOAD ERROR:', loaded.error.message)
 }
 
 const schema = z.object({
     PORT: z.coerce.number().default(4000),
     HOST: z.string().default('0.0.0.0'),
     MONGODB_URI: z.string().min(1),
-    MOLOFLOW_ORIGIN_URL: z.string().url(),
+    GATEWAY_PUBLISH_KEY: z.string().min(32),
 })
 
 const result = schema.safeParse(process.env)

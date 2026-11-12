@@ -1,103 +1,48 @@
-import type { FastifyPluginAsync, FastifyRequest, FastifyReply } from 'fastify'
-import fp from 'fastify-plugin'
-import { createHmac } from 'node:crypto'
-import type { Db } from 'mongodb'
-import { env } from '../config/env.js'
-import { getControlDb, getTenantDb } from '../database/mongo.js'
+import crypto from 'node:crypto'
+import type {FastifyRequest} from 'fastify'
+import {getEndpoints} from '../database/mongo.js'
 
-export interface TenantContext {
-    enterpriseId: string
-    keyId: string
-    permissions: string[]
-    db: Db
-}
-
-declare module 'fastify' {
-    interface FastifyRequest {
-        tenant: TenantContext
-    }
-}
-
-function hashApiKey(apiKey: string): string {
-    return createHmac('sha256', env.GATEWAY_KEY_PEPPER)
-        .update(apiKey)
+export function hashKey(key: string): string {
+    return crypto.createHash('sha256')
+        .update(key)
         .digest('hex')
 }
 
-const authPluginCallback: FastifyPluginAsync = async (app) => {
-    app.decorateRequest('tenant')
+export function safeCompare(a: string, b: string): boolean {
+    const first = Buffer.from(a, 'hex')
+    const second = Buffer.from(b, 'hex')
 
-    app.addHook('preHandler', async (request: FastifyRequest, reply: FastifyReply) => {
-        // Пропускаем публичные эндпоинты
-        if (request.url === '/health' || request.url.startsWith('/connections')) {
-            return
-        }
+    if (first.length !== second.length || first.length === 0) {
+        return false
+    }
 
-        if (request.method === 'OPTIONS') {
-            return
-        }
-
-        const rawKey = request.headers['x-api-key'] || request.headers['authorization']
-        if (!rawKey || typeof rawKey !== 'string') {
-            return reply.code(401).send({
-                success: false,
-                error: 'UNAUTHORIZED',
-                message: 'Требуется заголовок X-API-Key или Authorization: Bearer <key>',
-            })
-        }
-
-        const apiKey = rawKey.replace(/^Bearer\s+/i, '').trim()
-        if (!apiKey.startsWith('mf_live_')) {
-            return reply.code(401).send({
-                success: false,
-                error: 'INVALID_API_KEY_FORMAT',
-                message: 'Некорректный формат API-ключа',
-            })
-        }
-
-        const parts = apiKey.split('_')
-        // Формат: mf_live_<keyId>_<secret>
-        if (parts.length < 4) {
-            return reply.code(401).send({
-                success: false,
-                error: 'INVALID_API_KEY',
-                message: 'Недействительный ключ доступа',
-            })
-        }
-
-        const keyId = parts[2]
-        const keyHash = hashApiKey(apiKey)
-
-        const controlDb = getControlDb()
-        const credential = await controlDb.collection('api_credentials').findOne({
-            keyId,
-            keyHash,
-            status: 'active',
-        })
-
-        if (!credential) {
-            return reply.code(401).send({
-                success: false,
-                error: 'API_KEY_NOT_FOUND',
-                message: 'Ключ не найден или деактивирован',
-            })
-        }
-
-        // Обновляем статистику асинхронно
-        controlDb.collection('api_credentials').updateOne(
-            { _id: credential._id },
-            { $set: { lastUsedAt: new Date() } }
-        ).catch(() => {})
-
-        const tenantDb = getTenantDb(credential.enterpriseId)
-
-        request.tenant = {
-            enterpriseId: credential.enterpriseId,
-            keyId: credential.keyId,
-            permissions: credential.permissions || [],
-            db: tenantDb,
-        }
-    })
+    return crypto.timingSafeEqual(first, second)
 }
 
-export const authPlugin = fp(authPluginCallback)
+export async function authorizeEndpoint(
+    request: FastifyRequest,
+    endpointId: string
+) {
+    const key = request.headers['x-molo-key']
+
+    if (typeof key !== 'string' || !key) {
+        return null
+    }
+
+    const endpoints = await getEndpoints()
+
+    const endpoint = await endpoints.findOne({
+        endpointId,
+        enabled: true,
+    })
+
+    if (!endpoint) return null
+
+    const suppliedHash = hashKey(key)
+
+    if (!safeCompare(suppliedHash, endpoint.keyHash)) {
+        return null
+    }
+
+    return endpoint
+}
