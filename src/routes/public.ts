@@ -16,11 +16,7 @@ export async function publicRoutes(app: FastifyInstance) {
             })
         }
 
-        const endpoint = await authorizeEndpoint(request, {
-            enterpriseId,
-            slug
-        })
-
+        const endpoint: any = await authorizeEndpoint(request, {enterpriseId, slug})
         if (!endpoint) {
             return reply.code(401).send({
                 success: false,
@@ -36,43 +32,14 @@ export async function publicRoutes(app: FastifyInstance) {
             })
         }
 
-        // 1. Если задан внешний MOLOFLOW_API_URL, пробуем проксировать запрос напрямую на сервер MoloFlow
-        const moloflowUrl = process.env.MOLOFLOW_API_URL
-        if (moloflowUrl) {
-            try {
-                const liveRes = await fetch(`${moloflowUrl.replace(/\/+$/, '')}/api/x/${enterpriseId}/${slug}`, {
-                    method,
-                    headers: {
-                        'content-type': 'application/json',
-                        'x-molo-key': (request.headers['x-molo-key'] as string) || (request.query as any)?.key || ''
-                    },
-                    body: method !== 'GET' && method !== 'HEAD' && request.body ? JSON.stringify(request.body) : undefined
-                })
-                if (liveRes.ok) {
-                    const liveData = await liveRes.json()
-                    return {
-                        success: true,
-                        endpoint: {
-                            id: endpoint.endpointId,
-                            name: endpoint.name,
-                            slug: endpoint.slug,
-                            updatedAt: new Date()
-                        },
-                        data: liveData
-                    }
-                }
-            } catch {
-                // Переходим к прямому выполнению скрипта в самом шлюзе
-            }
-        }
-
-        // 2. Выполняем скрипт модуля напрямую над БД предприятия molo_ent_<enterpriseId>
         if (endpoint.moduleId) {
             try {
                 const execResult = await executeTenantEndpointModule({
                     enterpriseId,
                     moduleId: String(endpoint.moduleId),
                     file: endpoint.file || '',
+                    slug: endpoint.slug || slug,
+                    moduleBundle: endpoint.moduleBundle || undefined,
                     context: {
                         method,
                         path: slug,
@@ -108,7 +75,6 @@ export async function publicRoutes(app: FastifyInstance) {
             }
         }
 
-        // 3. Отдаём сохранённый снимок данных (если скрипт не привязан или вернул кэш)
         return {
             success: true,
             endpoint: {
@@ -123,55 +89,4 @@ export async function publicRoutes(app: FastifyInstance) {
 
     app.all('/v1/:enterpriseId/:slug', handleGatewayRequest)
     app.all('/v1/:enterpriseId/*', handleGatewayRequest)
-
-    app.get('/api/v1/data/:endpointId', async (request, reply) => {
-        const {endpointId} = request.params as { endpointId: string }
-        const endpoint = await authorizeEndpoint(request, {endpointId})
-
-        if (!endpoint) {
-            return reply.code(401).send({success: false, error: 'Invalid Molo-Key'})
-        }
-
-        if (endpoint.enterpriseId && endpoint.moduleId) {
-            try {
-                const execResult = await executeTenantEndpointModule({
-                    enterpriseId: String(endpoint.enterpriseId),
-                    moduleId: String(endpoint.moduleId),
-                    file: endpoint.file || '',
-                    context: {
-                        method: 'GET',
-                        path: endpoint.slug || '',
-                        query: request.query || {},
-                        body: null,
-                        headers: request.headers || {}
-                    }
-                })
-                if (execResult.executed) {
-                    return {
-                        success: true,
-                        endpoint: {
-                            id: endpoint.endpointId,
-                            name: endpoint.name,
-                            slug: endpoint.slug,
-                            updatedAt: new Date()
-                        },
-                        data: execResult.data
-                    }
-                }
-            } catch {
-                // Фолбэк на сохранённый снимок
-            }
-        }
-
-        return {
-            success: true,
-            endpoint: {
-                id: endpoint.endpointId,
-                name: endpoint.name,
-                slug: endpoint.slug,
-                updatedAt: endpoint.updatedAt
-            },
-            data: endpoint.data ?? null
-        }
-    })
 }

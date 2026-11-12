@@ -1,7 +1,9 @@
+// src/app.ts
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
 import {publishRoutes} from './routes/publish.js'
 import {publicRoutes} from './routes/public.js'
+import {molodbRoutes} from './routes/molodb.js'
 
 export async function createApp() {
     const app = Fastify({
@@ -9,13 +11,13 @@ export async function createApp() {
         bodyLimit: 10 * 1024 * 1024,
     })
 
-    // Разрешаем CORS для публичных запросов
     await app.register(cors, {
         origin: true,
-        methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Molo-Key', 'X-Api-Key'],
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Molo-Key', 'X-Api-Key', 'x-molo-db-token'],
     })
 
+    await app.register(molodbRoutes)
     await app.register(publishRoutes)
     await app.register(publicRoutes)
 

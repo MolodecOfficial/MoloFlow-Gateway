@@ -2,6 +2,14 @@
 import vm from 'node:vm'
 import {type Db, ObjectId} from 'mongodb'
 import {getTenantDb} from '../database/mongo.js'
+import {
+    getGatewayBotStatus,
+    isBotPythonCode,
+    loadModuleBundleFromDb,
+    runPythonScriptOnce,
+    startGatewayPythonBot,
+    stopGatewayPythonBot
+} from './pythonManager.js'
 
 const DIRECTORY_ROOT_KEYS = new Set([
     '_id', 'id', 'title', 'code', 'description',
@@ -261,9 +269,11 @@ export async function executeTenantEndpointModule(params: {
     enterpriseId: string
     moduleId: string
     file?: string
+    slug?: string
+    moduleBundle?: any
     context: Record<string, any>
 }): Promise<{ executed: boolean; status?: number; headers?: Record<string, string>; data?: any }> {
-    const {enterpriseId, moduleId, file, context} = params
+    const {enterpriseId, moduleId, file, slug, moduleBundle, context} = params
     if (!enterpriseId || !moduleId || !/^[a-f0-9]{24}$/i.test(moduleId)) {
         return {executed: false}
     }
@@ -274,19 +284,77 @@ export async function executeTenantEndpointModule(params: {
         isActive: {$ne: false}
     })
 
-    if (!moduleDoc || (moduleDoc.format !== 'js' && moduleDoc.format !== 'ts')) {
+    const format = moduleDoc?.format || moduleBundle?.format
+    if (!format) return {executed: false}
+
+    // ── ВЫПОЛНЕНИЕ PYTHON-СКРИПТОВ И БОТОВ НА GATEWAY ──
+    if (format === 'py') {
+        const bundle = moduleBundle || await loadModuleBundleFromDb(enterpriseId, moduleId)
+        if (!bundle) return {executed: false}
+
+        const action = String(context?.query?.action || context?.body?.action || '').toLowerCase()
+        const isBot = isBotPythonCode(bundle.code, bundle.files)
+
+        if (isBot) {
+            if (action === 'stop') {
+                await stopGatewayPythonBot(enterpriseId, moduleId)
+                return {executed: true, status: 200, data: {status: 'stopped', module: bundle.name}}
+            }
+            if (action === 'restart') {
+                const st = await startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                return {
+                    executed: true,
+                    status: 200,
+                    data: {status: st.status, pid: st.pid, module: bundle.name, logs: st.logs.slice(-30)}
+                }
+            }
+
+            let status = getGatewayBotStatus(enterpriseId, moduleId)
+            if (!status || !status.running) {
+                await startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                status = getGatewayBotStatus(enterpriseId, moduleId)
+            }
+
+            return {
+                executed: true,
+                status: 200,
+                data: {
+                    type: 'python_bot_daemon',
+                    ...status
+                }
+            }
+        }
+
+        // Обычный запрос-ответный Python-скрипт
+        const pyRes = await runPythonScriptOnce(bundle, context, file)
+        if (!pyRes.ok) {
+            return {
+                executed: true,
+                status: 500,
+                data: {error: pyRes.error, logs: pyRes.logs}
+            }
+        }
+        return {
+            executed: true,
+            status: 200,
+            data: pyRes.result ?? {ok: true, logs: pyRes.logs}
+        }
+    }
+
+    if (format !== 'js' && format !== 'ts') {
         return {executed: false}
     }
 
+    // ── ВЫПОЛНЕНИЕ JS / TS МОДУЛЕЙ ──
     let rawCode = ''
-    if (file && Array.isArray(moduleDoc.files)) {
+    if (file && Array.isArray(moduleDoc?.files)) {
         const foundFile = moduleDoc.files.find(
             (f: any) => f.isServerFile && (f.name === file || f.path === file || f.name === `${file}.ts` || f.name === `${file}.js`)
         )
         if (foundFile?.code) rawCode = String(foundFile.code)
     }
 
-    if (!rawCode && moduleDoc.code) {
+    if (!rawCode && moduleDoc?.code) {
         rawCode = String(moduleDoc.code)
     }
 
@@ -299,18 +367,13 @@ export async function executeTenantEndpointModule(params: {
     const useMoloDb = (name: string) => db(name)
     const noopLogger = () => ({
         addLog: () => {
-        },
-        info: () => {
-        },
-        success: () => {
+        }, info: () => {
+        }, success: () => {
         },
         warn: () => {
-        },
-        warning: () => {
-        },
-        error: () => {
-        },
-        debug: () => {
+        }, warning: () => {
+        }, error: () => {
+        }, debug: () => {
         }
     })
 
@@ -318,15 +381,9 @@ export async function executeTenantEndpointModule(params: {
     const wrappedCode = `
       (async function(exports, module, context, moduleData, console, useLogger, useWindowManager, useNotifications, fetch, Buffer, setTimeout, clearTimeout, db, useMoloDb) {
         ${code}
-        if (typeof handler === 'function') {
-          return await handler(context);
-        }
-        if (typeof main === 'function') {
-          return await main(context);
-        }
-        if (typeof run === 'function') {
-          return await run(context);
-        }
+        if (typeof handler === 'function') return await handler(context);
+        if (typeof main === 'function') return await main(context);
+        if (typeof run === 'function') return await run(context);
         return exports;
       })
     `

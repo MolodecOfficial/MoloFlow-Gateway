@@ -2,6 +2,25 @@
 import {Collection, Db, MongoClient} from 'mongodb'
 import {env} from '../config/env.js'
 
+export interface GatewayModuleFile {
+    name: string
+    path: string
+    format: string
+    code: string
+    isServerFile?: boolean
+}
+
+export interface GatewayModuleBundle {
+    moduleId: string
+    enterpriseId: string
+    name: string
+    fileName: string
+    format: 'py' | 'js' | 'ts' | 'vue'
+    code: string
+    files: GatewayModuleFile[]
+    dependencies: Record<string, string>
+}
+
 export interface GatewayEndpoint {
     endpointId: string
     enterpriseId: string
@@ -9,6 +28,9 @@ export interface GatewayEndpoint {
     slug: string
     moduleId?: string
     file?: string
+    format?: 'py' | 'js' | 'ts' | 'vue'
+    isBot?: boolean
+    moduleBundle?: GatewayModuleBundle | null
     methods?: string[]
     data: unknown
     keyHash: string
@@ -35,16 +57,10 @@ export async function connectDatabase(): Promise<Db> {
     database = mongoClient.db()
 
     await database.collection<GatewayEndpoint>('gateway_endpoints')
-        .createIndex(
-            {endpointId: 1},
-            {unique: true}
-        )
+        .createIndex({endpointId: 1}, {unique: true})
 
     await database.collection<GatewayEndpoint>('gateway_endpoints')
-        .createIndex(
-            {enterpriseId: 1, slug: 1},
-            {unique: true}
-        )
+        .createIndex({enterpriseId: 1, slug: 1}, {unique: true})
 
     return database
 }
