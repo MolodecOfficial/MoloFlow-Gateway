@@ -1,7 +1,8 @@
 import type { FastifyPluginAsync } from 'fastify'
 import { z } from 'zod'
-
-import { connectEnterprise } from '../services/enterprise-connection.js'
+import bcrypt from 'bcrypt'
+import { getMainDb, getTenantDb, getControlDb } from '../database/mongo.js'
+import { generateMoloKey } from '../services/connect.js'
 
 const schema = z.object({
     inn: z.string().trim().regex(/^\d{10}(\d{2})?$/),
@@ -10,56 +11,68 @@ const schema = z.object({
 })
 
 const routes: FastifyPluginAsync = async (app) => {
-    app.post('/connections', {
-        config: {
-            rateLimit: {
-                max: 5,
-                timeWindow: '15 minutes',
-            },
-        },
-    }, async (request, reply) => {
+    // POST /connections — Быстрый выпуск X-Molo-Key по ИНН и ключу предприятия
+    app.post('/connections', async (request, reply) => {
         const parsed = schema.safeParse(request.body)
 
         if (!parsed.success) {
             return reply.code(400).send({
                 success: false,
                 error: 'INVALID_INPUT',
-                message: 'Проверьте ИНН, код доступа и название интеграции',
+                message: 'Проверьте ИНН и код доступа предприятия',
             })
         }
 
-        try {
-            const result = await connectEnterprise(parsed.data)
+        const { inn, keypass, integrationName } = parsed.data
+        const mainDb = getMainDb()
 
-            return reply.code(201).send({
-                success: true,
-                message: 'Предприятие успешно подключено',
-                ...result,
-            })
-        } catch (error) {
-            const err = error as Error & { statusCode?: number }
-            const status = err.statusCode ?? 500
-
-            request.log.error(
-                { statusCode: status },
-                'Enterprise connection failed',
-            )
-
-            return reply.code(status).send({
+        const enterprise: any = await mainDb.collection('enterprises').findOne({ inn })
+        if (!enterprise) {
+            return reply.code(401).send({
                 success: false,
-                error: status === 401
-                    ? 'AUTHENTICATION_FAILED'
-                    : status === 409
-                        ? 'ENTERPRISE_NOT_READY'
-                        : status === 400
-                            ? 'INVALID_INPUT'
-                            : 'CONNECTION_FAILED',
-
-                message: status >= 500
-                    ? 'Не удалось подключить предприятие'
-                    : err.message,
+                error: 'AUTHENTICATION_FAILED',
+                message: 'Предприятие с таким ИНН не найдено',
             })
         }
+
+        const valid = await bcrypt.compare(keypass, enterprise.keypass)
+        if (!valid) {
+            return reply.code(401).send({
+                success: false,
+                error: 'AUTHENTICATION_FAILED',
+                message: 'Неверный код доступа предприятия',
+            })
+        }
+
+        const enterpriseId = enterprise._id.toString()
+        const tenantDb = getTenantDb(enterpriseId)
+        await tenantDb.command({ ping: 1 })
+
+        // Генерируем Molo-Key
+        const { key, keyHash } = generateMoloKey()
+
+        const controlDb = getControlDb()
+        await controlDb.collection('api_credentials').insertOne({
+            enterpriseId,
+            keyHash,
+            name: integrationName || 'Внешняя интеграция',
+            createdAt: new Date(),
+            lastUsedAt: null,
+        })
+
+        return reply.code(201).send({
+            success: true,
+            message: 'Ключ успешно создан',
+            enterprise: {
+                id: enterpriseId,
+                name: enterprise.enterpriseName,
+                inn: enterprise.inn,
+            },
+            moloKey: key,
+            headersExample: {
+                'X-Molo-Key': key,
+            },
+        })
     })
 }
 

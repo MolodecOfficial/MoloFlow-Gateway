@@ -1,162 +1,154 @@
-import bcrypt from 'bcrypt'
-import { ObjectId } from 'mongodb'
-import {
-    createHmac,
-    randomBytes,
-    randomUUID,
-} from 'node:crypto'
-
+import { createHash, timingSafeEqual, randomBytes, randomUUID } from 'node:crypto'
+import { getControlDb } from '../database/mongo.js'
 import { env } from '../config/env.js'
-import {
-    getMainDb,
-    getControlDb,
-    getTenantDb,
-} from '../database/mongo.js'
 
-interface EnterpriseDocument {
-    _id: ObjectId
-    enterpriseName: string
-    inn: string
-    keypass: string
-    ownershipForm?: string
-    status?: 'provisioning' | 'active' | 'deleting'
+export interface ConnectAuth {
+    enabled: boolean
+    keyHash: string
 }
 
-interface ConnectInput {
-    inn: string
-    keypass: string
-    integrationName?: string
+export interface ConnectSnapshotDoc {
+    tenant: string
+    route: string
+    data: any
+    auth: ConnectAuth
+    status?: string
+    moduleBundle?: any
+    publicUrl: string
+    etag: string
+    totalHits: number
+    createdAt: Date
+    updatedAt: Date
+    lastUsedAt?: Date
 }
 
-function createApiKey() {
-    const keyId = randomUUID()
-    const secret = randomBytes(32).toString('base64url')
-
-    return {
-        keyId,
-        secret,
-        apiKey: `mf_live_${keyId}_${secret}`,
-    }
+export function hashMoloKey(plainKey: string): string {
+    return createHash('sha256').update(plainKey.trim(), 'utf8').digest('hex')
 }
 
-function hashApiKey(secret: string): string {
-    return createHmac('sha256', env.GATEWAY_KEY_PEPPER)
-        .update(secret)
-        .digest('hex')
+export function computeEtag(data: any): string {
+    const str = typeof data === 'string' ? data : JSON.stringify(data ?? null)
+    const hash = createHash('sha256').update(str).digest('hex').slice(0, 27)
+    return `W/"${hash}"`
 }
 
-export async function connectEnterprise(input: ConnectInput) {
-    const inn = input.inn.trim()
-    const keypass = input.keypass
+export function safeCompareHash(inputHash: string, targetHash: string): boolean {
+    if (!inputHash || !targetHash) return false
+    const a = Buffer.from(inputHash.toLowerCase(), 'hex')
+    const b = Buffer.from(targetHash.toLowerCase(), 'hex')
+    if (a.length !== b.length || a.length === 0) return false
+    return timingSafeEqual(a, b)
+}
 
-    if (!/^\d{10}(\d{2})?$/.test(inn)) {
-        throw Object.assign(new Error('Некорректный ИНН'), {
-            statusCode: 400,
-        })
+export function normalizeRoute(rawRoute: string): string {
+    return String(rawRoute || '')
+        .trim()
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\/+/g, '/')
+}
+
+/** Сохранение или перезапись снепшота (POST из MoloFlow) */
+export async function saveSnapshot(params: {
+    tenant: string
+    route: string
+    data: any
+    auth: ConnectAuth
+    status?: string
+    moduleBundle?: any
+}): Promise<ConnectSnapshotDoc> {
+    const db = getControlDb()
+    const route = normalizeRoute(params.route)
+    const etag = computeEtag(params.data)
+    const publicUrl = `${env.BASE_URL.replace(/\/+$/, '')}/v1/${params.tenant}/${route}`
+
+    const updateDoc = {
+        tenant: params.tenant,
+        route,
+        data: params.data,
+        auth: {
+            enabled: params.auth?.enabled !== false,
+            keyHash: String(params.auth?.keyHash || '').toLowerCase(),
+        },
+        status: params.status || 'published',
+        moduleBundle: params.moduleBundle || null,
+        publicUrl,
+        etag,
+        updatedAt: new Date(),
     }
 
-    if (!keypass || keypass.length > 256) {
-        throw Object.assign(new Error('Некорректный код доступа'), {
-            statusCode: 400,
-        })
-    }
-
-    // 1. Находим предприятие в центральной БД MoloFlow
-    const mainDb = getMainDb()
-
-    const enterprise = await mainDb
-        .collection<EnterpriseDocument>('enterprises')
-        .findOne({ inn })
-
-    if (!enterprise) {
-        throw Object.assign(
-            new Error('Предприятие с таким ИНН не найдено'),
-            { statusCode: 401 },
-        )
-    }
-
-    // 2. Проверяем статус
-    if (enterprise.status && enterprise.status !== 'active') {
-        throw Object.assign(
-            new Error('Предприятие ещё не готово к работе'),
-            { statusCode: 409 },
-        )
-    }
-
-    // 3. Проверяем существующий bcrypt-хеш
-    const validKey = await bcrypt.compare(
-        keypass,
-        enterprise.keypass,
-    )
-
-    if (!validKey) {
-        throw Object.assign(
-            new Error('Неверный код доступа'),
-            { statusCode: 401 },
-        )
-    }
-
-    const enterpriseId = enterprise._id.toString()
-
-    // 4. Получаем базу предприятия
-    const tenantDb = getTenantDb(enterpriseId)
-
-    // Проверяем доступ к базе предприятия
-    await tenantDb.command({ ping: 1 })
-
-    // 5. Регистрируем предприятие в Gateway
-    const controlDb = getControlDb()
-
-    await controlDb.collection('enterprise_connections').updateOne(
-        { enterpriseId },
+    await db.collection<ConnectSnapshotDoc>('connect_snapshots').updateOne(
+        { tenant: params.tenant, route },
         {
-            $set: {
-                enterpriseId,
-                enterpriseName: enterprise.enterpriseName,
-                inn: enterprise.inn,
-                status: 'active',
-                lastVerifiedAt: new Date(),
-                updatedAt: new Date(),
-            },
+            $set: updateDoc,
             $setOnInsert: {
                 createdAt: new Date(),
+                totalHits: 0,
             },
         },
-        { upsert: true },
+        { upsert: true }
     )
 
-    // 6. Создаём отдельный ключ для интеграции
-    const generated = createApiKey()
+    return { ...updateDoc, createdAt: new Date(), totalHits: 0 }
+}
 
-    const credential = {
-        keyId: generated.keyId,
-        enterpriseId,
-        keyHash: hashApiKey(generated.apiKey),
-        name: input.integrationName?.trim() || 'Новая интеграция',
-        permissions: ['api:read', 'api:write'],
-        status: 'active',
-        createdAt: new Date(),
-        lastUsedAt: null,
+/** Обновление только авторизации или статуса (PUT из MoloFlow) */
+export async function updateSnapshot(
+    tenant: string,
+    rawRoute: string,
+    patch: { auth?: ConnectAuth; status?: string; [key: string]: any }
+): Promise<boolean> {
+    const db = getControlDb()
+    const route = normalizeRoute(rawRoute)
+    const $set: Record<string, any> = { updatedAt: new Date() }
+
+    if (patch.auth) {
+        $set['auth.enabled'] = patch.auth.enabled !== false
+        $set['auth.keyHash'] = String(patch.auth.keyHash || '').toLowerCase()
+    }
+    if (patch.status) {
+        $set.status = patch.status
     }
 
-    await controlDb.collection('api_credentials').insertOne(credential)
+    const res = await db.collection('connect_snapshots').updateOne(
+        { tenant, route },
+        { $set }
+    )
 
-    // 7. Возвращаем ключ только один раз
+    return res.matchedCount > 0
+}
+
+/** Удаление публикации (DELETE из MoloFlow) */
+export async function deleteSnapshot(tenant: string, rawRoute: string): Promise<boolean> {
+    const db = getControlDb()
+    const route = normalizeRoute(rawRoute)
+    const res = await db.collection('connect_snapshots').deleteOne({ tenant, route })
+    return res.deletedCount > 0
+}
+
+/** Поиск опубликованного снепшота */
+export async function findSnapshot(tenant: string, rawRoute: string): Promise<ConnectSnapshotDoc | null> {
+    const db = getControlDb()
+    const route = normalizeRoute(rawRoute)
+    return await db.collection<ConnectSnapshotDoc>('connect_snapshots').findOne({ tenant, route })
+}
+
+/** Фиксация вызова эндпоинта */
+export function touchSnapshotHit(tenant: string, route: string): void {
+    const db = getControlDb()
+    db.collection('connect_snapshots').updateOne(
+        { tenant, route },
+        {
+            $set: { lastUsedAt: new Date() },
+            $inc: { totalHits: 1 }
+        }
+    ).catch(() => {})
+}
+
+/** Генератор ключа Connect в формате MoloFlow */
+export function generateMoloKey() {
+    const secret = randomBytes(32).toString('base64url')
     return {
-        enterprise: {
-            id: enterpriseId,
-            name: enterprise.enterpriseName,
-            inn: enterprise.inn,
-            ownershipForm: enterprise.ownershipForm,
-        },
-
-        integration: {
-            id: generated.keyId,
-            name: credential.name,
-        },
-
-        apiKey: generated.apiKey,
-        database: `molo_ent_${enterpriseId}`,
-        createdAt: credential.createdAt.toISOString(),
+        key: secret,
+        keyHash: hashMoloKey(secret),
     }
 }
