@@ -17,6 +17,7 @@
     "dotenv": "^18.0.9",
     "fastify": "^5.12.8",
     "mongodb": "^7.8.0",
+    "pyodide": "^314.0.7",
     "zod": "^4.6.7"
   },
   "devDependencies": {
