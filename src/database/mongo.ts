@@ -1,3 +1,4 @@
+// src/database/mongo.ts
 import {Collection, Db, MongoClient} from 'mongodb'
 import {env} from '../config/env.js'
 
@@ -6,6 +7,9 @@ export interface GatewayEndpoint {
     enterpriseId: string
     name: string
     slug: string
+    moduleId?: string
+    file?: string
+    methods?: string[]
     data: unknown
     keyHash: string
     enabled: boolean
@@ -16,13 +20,19 @@ export interface GatewayEndpoint {
 let client: MongoClient | null = null
 let database: Db | null = null
 
+export async function getMongoClient(): Promise<MongoClient> {
+    if (!client) {
+        client = new MongoClient(env.MONGODB_URI)
+        await client.connect()
+    }
+    return client
+}
+
 export async function connectDatabase(): Promise<Db> {
     if (database) return database
 
-    client = new MongoClient(env.MONGODB_URI)
-    await client.connect()
-
-    database = client.db()
+    const mongoClient = await getMongoClient()
+    database = mongoClient.db()
 
     await database.collection<GatewayEndpoint>('gateway_endpoints')
         .createIndex(
@@ -37,6 +47,11 @@ export async function connectDatabase(): Promise<Db> {
         )
 
     return database
+}
+
+export async function getTenantDb(enterpriseId: string): Promise<Db> {
+    const mongoClient = await getMongoClient()
+    return mongoClient.db(`molo_ent_${enterpriseId.trim().toLowerCase()}`)
 }
 
 export async function getEndpoints(): Promise<Collection<GatewayEndpoint>> {

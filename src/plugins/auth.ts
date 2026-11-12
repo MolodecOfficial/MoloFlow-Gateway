@@ -1,6 +1,7 @@
+// src/plugins/auth.ts
 import crypto from 'node:crypto'
 import type {FastifyRequest} from 'fastify'
-import {connectDatabase, getEndpoints} from '../database/mongo.js'
+import {getEndpoints, getTenantDb} from '../database/mongo.js'
 
 export function hashKey(key: string): string {
     return crypto.createHash('sha256')
@@ -9,14 +10,18 @@ export function hashKey(key: string): string {
 }
 
 export function safeCompare(a: string, b: string): boolean {
-    const first = Buffer.from(a, 'hex')
-    const second = Buffer.from(b, 'hex')
+    try {
+        const first = Buffer.from(a, 'hex')
+        const second = Buffer.from(b, 'hex')
 
-    if (first.length !== second.length || first.length === 0) {
+        if (first.length !== second.length || first.length === 0) {
+            return false
+        }
+
+        return crypto.timingSafeEqual(first, second)
+    } catch {
         return false
     }
-
-    return crypto.timingSafeEqual(first, second)
 }
 
 export interface EndpointLookup {
@@ -29,7 +34,6 @@ export async function authorizeEndpoint(
     request: FastifyRequest,
     lookup: EndpointLookup
 ) {
-    // Извлекаем ключ из заголовков X-Molo-Key, X-Api-Key, Bearer или query-параметра
     const authHeader = (request.headers['authorization'] as string) || ''
     const bearer = authHeader.replace(/^Bearer\s+/i, '').trim()
 
@@ -47,8 +51,40 @@ export async function authorizeEndpoint(
     const key = rawKey.trim()
     const endpoints = await getEndpoints()
 
-    // 1. Поиск в коллекции шлюза gateway_endpoints
-    let query: Record<string, any> = {enabled: true}
+    let endpoint: any = null
+
+    // 1. Сначала проверяем живую коллекцию molo_endpoints в базе предприятия molo_ent_<id>,
+    // чтобы всегда видеть актуальный moduleId, file, keyHash и настройки.
+    if (lookup.enterpriseId && lookup.slug) {
+        try {
+            const tenantDb = await getTenantDb(lookup.enterpriseId)
+            const tenantEp = await tenantDb.collection('molo_endpoints').findOne({
+                slug: lookup.slug,
+                enabled: {$ne: false}
+            })
+
+            if (tenantEp) {
+                endpoint = {
+                    endpointId: String(tenantEp._id),
+                    enterpriseId: lookup.enterpriseId,
+                    name: tenantEp.description || tenantEp.slug,
+                    slug: tenantEp.slug,
+                    moduleId: tenantEp.moduleId ? String(tenantEp.moduleId) : undefined,
+                    file: tenantEp.file || '',
+                    methods: Array.isArray(tenantEp.methods) ? tenantEp.methods : ['GET'],
+                    data: tenantEp.data ?? undefined,
+                    keyHash: String(tenantEp.connectKeyHash || tenantEp.keyHash || '').toLowerCase(),
+                    enabled: tenantEp.enabled !== false,
+                    updatedAt: tenantEp.updatedAt || new Date()
+                }
+            }
+        } catch {
+            // Если база предприятия недоступна, переходим к коллекции gateway_endpoints
+        }
+    }
+
+    // 2. Дополняем или ищем в глобальной коллекции gateway_endpoints
+    const query: Record<string, any> = {enabled: true}
     if (lookup.enterpriseId && lookup.slug) {
         query.enterpriseId = lookup.enterpriseId
         query.slug = lookup.slug
@@ -56,34 +92,19 @@ export async function authorizeEndpoint(
         query.endpointId = lookup.endpointId
     }
 
-    let endpoint: any = await endpoints.findOne(query)
+    const publishedEp: any = await endpoints.findOne(query)
 
-    // 2. Фолбэк на базу предприятия molo_ent_<id>, если данные не публиковались через POST /publish
-    if (!endpoint && lookup.enterpriseId && lookup.slug) {
-        try {
-            const db = await connectDatabase()
-            // Клиент MongoDB из mongo.ts
-            const tenantDb = (db as any).client?.db ? (db as any).client.db(`molo_ent_${lookup.enterpriseId}`) : null
-            if (tenantDb) {
-                const tenantEp = await tenantDb.collection('molo_endpoints').findOne({
-                    slug: lookup.slug,
-                    enabled: true,
-                })
-                if (tenantEp) {
-                    endpoint = {
-                        endpointId: String(tenantEp._id),
-                        enterpriseId: lookup.enterpriseId,
-                        name: tenantEp.description || tenantEp.slug,
-                        slug: tenantEp.slug,
-                        data: tenantEp.data ?? {status: 'LIVE', slug: tenantEp.slug},
-                        keyHash: tenantEp.connectKeyHash || tenantEp.keyHash,
-                        enabled: tenantEp.enabled !== false,
-                        updatedAt: tenantEp.updatedAt || new Date(),
-                    }
-                }
-            }
-        } catch {
-            // Игнорируем ошибку обращения к tenant БД
+    if (!endpoint && publishedEp) {
+        endpoint = publishedEp
+    } else if (endpoint && publishedEp) {
+        if (endpoint.data === undefined && publishedEp.data !== undefined) {
+            endpoint.data = publishedEp.data
+        }
+        if (!endpoint.keyHash && publishedEp.keyHash) {
+            endpoint.keyHash = String(publishedEp.keyHash).toLowerCase()
+        }
+        if (!endpoint.moduleId && publishedEp.moduleId) {
+            endpoint.moduleId = String(publishedEp.moduleId)
         }
     }
 

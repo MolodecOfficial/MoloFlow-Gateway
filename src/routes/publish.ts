@@ -1,3 +1,4 @@
+// src/routes/publish.ts
 import type {FastifyInstance} from 'fastify'
 import {timingSafeEqual} from 'node:crypto'
 import {getEndpoints} from '../database/mongo.js'
@@ -19,7 +20,7 @@ export async function publishRoutes(app: FastifyInstance) {
         if (!verifyPublishKey(token)) {
             return reply.code(401).send({
                 success: false,
-                error: 'Unauthorized',
+                error: 'Unauthorized'
             })
         }
 
@@ -28,6 +29,9 @@ export async function publishRoutes(app: FastifyInstance) {
             enterpriseId: string
             name?: string
             slug: string
+            moduleId?: string
+            file?: string
+            methods?: string[]
             data: unknown
             keyHash?: string
             moloKey?: string
@@ -41,7 +45,7 @@ export async function publishRoutes(app: FastifyInstance) {
         ) {
             return reply.code(400).send({
                 success: false,
-                error: 'Invalid payload: enterpriseId, slug and data are required',
+                error: 'Invalid payload: enterpriseId, slug and data are required'
             })
         }
 
@@ -53,9 +57,12 @@ export async function publishRoutes(app: FastifyInstance) {
             enterpriseId: body.enterpriseId,
             name: body.name || body.slug,
             slug: body.slug,
+            moduleId: body.moduleId || '',
+            file: body.file || '',
+            methods: Array.isArray(body.methods) ? body.methods : ['GET'],
             data: body.data,
             enabled: true,
-            updatedAt: new Date(),
+            updatedAt: new Date()
         }
 
         if (body.keyHash) {
@@ -69,8 +76,8 @@ export async function publishRoutes(app: FastifyInstance) {
             {
                 $set: update,
                 $setOnInsert: {
-                    createdAt: new Date(),
-                },
+                    createdAt: new Date()
+                }
             },
             {upsert: true}
         )
@@ -79,7 +86,7 @@ export async function publishRoutes(app: FastifyInstance) {
             success: true,
             endpointId,
             slug: body.slug,
-            updated: true,
+            updated: true
         }
     })
 }
