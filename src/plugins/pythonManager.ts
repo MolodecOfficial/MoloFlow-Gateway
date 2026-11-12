@@ -101,7 +101,7 @@ export async function loadModuleBundleFromDb(enterpriseId: string, moduleId: str
 }
 
 // ---------------------------------------------------------------------------
-// Чистый moloflow_db.py для связи с БД предприятия через шлюз
+// 1. Клиент MoloDB
 // ---------------------------------------------------------------------------
 export const MOLOFLOW_DB_PY_SOURCE = `# moloflow_db.py
 import asyncio
@@ -212,8 +212,9 @@ class MoloDB:
         return Database(self, name)
 
     def _request(self, db_name, col, body):
-        import __main__
-        bridge_fn = getattr(__main__, "gateway_db_op", None)
+        import sys
+        main_mod = sys.modules.get("__main__")
+        bridge_fn = getattr(main_mod, "gateway_db_op", None)
         if bridge_fn:
             import json
             raw = asyncio.run(bridge_fn(self.enterprise, db_name, col, json.dumps(body, ensure_ascii=False)))
@@ -245,10 +246,10 @@ db = MoloDB()
 `
 
 // ---------------------------------------------------------------------------
-// ПОЛНОЦЕННЫЙ AIOGRAM 3.X НА ЧИСТОМ PYTHON (С поддержкой F, Inline-кнопок и CallbackQuery)
+// 2. aiogram 3.x с проксированием сетевых вызовов в Node.js (где TLS 100% работает)
 // ---------------------------------------------------------------------------
 export const AIOGRAM_CLEAN_SOURCE = `# aiogram package
-import asyncio, inspect, json, logging, ssl, urllib.error, urllib.request
+import asyncio, inspect, json, logging, sys
 
 logger = logging.getLogger("aiogram")
 
@@ -421,21 +422,6 @@ class Bot:
         base_tpl = getattr(self.session.api, "base", "https://api.telegram.org/bot{token}/{method}")
         return base_tpl.format(token=self.token, method=method)
 
-    def _sync_http_call(self, url, clean_payload):
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(clean_payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MoloFlowGatewayBot/1.0"
-            },
-            method="POST"
-        )
-        ctx = ssl.create_default_context()
-        with urllib.request.urlopen(req, timeout=25, context=ctx) as res:
-            return res.read().decode("utf-8")
-
     async def _call(self, method, payload=None):
         url = self._build_url(method)
         clean_payload = {}
@@ -444,7 +430,12 @@ class Bot:
                 if hasattr(v, "to_dict"): clean_payload[k] = v.to_dict()
                 else: clean_payload[k] = v
 
-        raw_res = await asyncio.to_thread(self._sync_http_call, url, clean_payload)
+        main_mod = sys.modules.get("__main__")
+        http_fn = getattr(main_mod, "gateway_http_post", None)
+        if not http_fn:
+            raise RuntimeError("gateway_http_post bridge not found")
+
+        raw_res = await http_fn(url, json.dumps(clean_payload, ensure_ascii=False))
         data = json.loads(str(raw_res) or "{}")
         if not data.get("ok"):
             raise RuntimeError(data.get("description") or f"Telegram API error in {method}")
@@ -744,14 +735,7 @@ async function getGatewayPyodide() {
             const {loadPyodide} = await import('pyodide')
             const py = await loadPyodide()
 
-            // 1. Загружаем micropip со стороны JavaScript (как просит документация Pyodide)
-            try {
-                await py.loadPackage('micropip')
-            } catch (e) {
-                console.warn('[Pyodide] loadPackage micropip warning:', e)
-            }
-
-            // 2. Мост MoloDB к базе данных предприятия
+            // Мост к MoloDB
             py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
                     const res = await executeGatewayMoloDbOp(
@@ -766,7 +750,20 @@ async function getGatewayPyodide() {
                 }
             })
 
-            // 3. Запуск бутстрапа и регистрация пакетов
+            // Мост для Telegram HTTPS-запросов (обрабатывается Node.js с поддержкой TLS!)
+            py.globals.set('gateway_http_post', async (url: string, bodyStr: string) => {
+                const res = await fetch(String(url), {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'Accept': 'application/json',
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MoloFlowGatewayBot/1.0'
+                    },
+                    body: String(bodyStr || '{}')
+                })
+                return await res.text()
+            })
+
             await py.runPythonAsync(GATEWAY_PYODIDE_BOOTSTRAP)
             py.globals.get('_setup_gateway_base')(MOLOFLOW_DB_PY_SOURCE, AIOGRAM_CLEAN_SOURCE)
             return py
@@ -848,7 +845,7 @@ export async function startGatewayPythonBot(
 
     activeBots.set(key, botState)
 
-    // ВАРИАНТ 1: Если на сервере установлен реальный python3
+    // ВАРИАНТ 1: Если на хостинге установлен python3
     if (pyBin) {
         const {workDir, entryFile: nativeEntry} = await prepareNativeWorkspace(bundle, entryOverride)
         const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
@@ -895,7 +892,7 @@ export async function startGatewayPythonBot(
         return botState
     }
 
-    // ВАРИАНТ 2: Запуск через Node.js Pyodide со встроенной поддержкой F, CallbackQuery и Telegram API
+    // ВАРИАНТ 2: Pyodide в Node.js (запросы через Node.js fetch с рабочим TLS)
     try {
         const py = await getGatewayPyodide()
         py.setStdout({batched: (s: string) => pushLog(s)})
