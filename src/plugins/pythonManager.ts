@@ -532,7 +532,11 @@ class Dispatcher:
                         break
 
                 try:
-                    updates = await bot.get_updates(offset=offset, timeout=6)
+                    updates = await bot.get_updates(
+                        offset=offset,
+                        timeout=6,
+                        allowed_updates=["message", "edited_message", "callback_query"]
+                    )
                     for upd in updates or []:
                         upd_id = upd.get("update_id")
                         if upd_id is not None: offset = upd_id + 1
@@ -544,6 +548,8 @@ class Dispatcher:
                             cb_obj = CallbackQuery(upd["callback_query"], bot=bot)
                             logger.info(f"🔘 Нажата кнопка: data='{cb_obj.data}' от {cb_obj.from_user.full_name}")
                             await self._dispatch_event(self._callback_handlers, cb_obj, "CallbackQuery")
+                        else:
+                            logger.info(f"ℹ️ Другой тип апдейта: {list(upd.keys())}")
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
