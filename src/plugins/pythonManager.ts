@@ -27,7 +27,9 @@ const activeBots = new Map<string, ManagedPythonBot>()
 const startingLocks = new Map<string, Promise<ManagedPythonBot>>()
 let detectedPythonBin: string | null | undefined = undefined
 let pyodideInstancePromise: Promise<any> | null = null
+let keepAliveStarted = false
 const bundleFingerprints = new Map<string, string>()
+
 
 // ---------------------------------------------------------------------------
 // Распределённая блокировка в MongoDB: гарантирует 1 активный инстанс бота
@@ -473,7 +475,7 @@ class Dispatcher:
         res = cb(bot) if len(sig.parameters) > 0 else cb()
         if inspect.isawaitable(res): await res
 
-    async def _dispatch_event(self, handlers, event_obj):
+    async def _dispatch_event(self, handlers, event_obj, event_type="event"):
         for filters, handler in handlers:
             matched = True
             for flt in filters:
@@ -482,9 +484,14 @@ class Dispatcher:
                         matched = False
                         break
                 elif callable(flt):
-                    r = flt(event_obj)
-                    if inspect.isawaitable(r): r = await r
-                    if not r:
+                    try:
+                        r = flt(event_obj)
+                        if inspect.isawaitable(r): r = await r
+                        if not r:
+                            matched = False
+                            break
+                    except Exception as fe:
+                        logger.warning(f"Filter error in {handler.__name__}: {fe}")
                         matched = False
                         break
             if matched:
@@ -492,8 +499,10 @@ class Dispatcher:
                     res = handler(event_obj)
                     if inspect.isawaitable(res): await res
                 except Exception as e:
-                    logger.error(f"Handler error: {e}")
-                break
+                    logger.error(f"Handler {handler.__name__} error: {e}\\n{traceback.format_exc()}")
+                return True
+        logger.warning(f"[{event_type}] Не найден подходящий обработчик для данных: {getattr(event_obj, 'data', getattr(event_obj, 'text', ''))}")
+        return False
 
     async def start_polling(self, bot: Bot, drop_pending_updates=False, **kwargs):
         main_mod = sys.modules.get("__main__")
@@ -510,6 +519,7 @@ class Dispatcher:
         spawned_tasks = set(asyncio.all_tasks()) - tasks_before
 
         offset = None
+        logger.info("Поллинг Telegram запущен, слушаем сообщения и нажатия кнопок...")
         try:
             while True:
                 # 1. Проверяем, не запущен ли уже более свежий экземпляр этого бота
@@ -527,15 +537,18 @@ class Dispatcher:
                         upd_id = upd.get("update_id")
                         if upd_id is not None: offset = upd_id + 1
                         if upd.get("message"):
-                            await self._dispatch_event(self._message_handlers, Message(upd["message"], bot=bot))
+                            msg_obj = Message(upd["message"], bot=bot)
+                            logger.info(f"📩 Новое сообщение от {msg_obj.from_user.full_name}: {msg_obj.text or '[медиа]'}")
+                            await self._dispatch_event(self._message_handlers, msg_obj, "Message")
                         elif upd.get("callback_query"):
-                            await self._dispatch_event(self._callback_handlers, CallbackQuery(upd["callback_query"], bot=bot))
+                            cb_obj = CallbackQuery(upd["callback_query"], bot=bot)
+                            logger.info(f"🔘 Нажата кнопка: data='{cb_obj.data}' от {cb_obj.from_user.full_name}")
+                            await self._dispatch_event(self._callback_handlers, cb_obj, "CallbackQuery")
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
                     err_str = str(e)
                     if "Conflict:" in err_str:
-                        # Если другой запрос getUpdates ещё висит на стороне Telegram — ждём завершения его таймаута
                         if check_lock_fn and not (await check_lock_fn(bot_key, my_run_id)):
                             break
                         await asyncio.sleep(5)
@@ -617,7 +630,7 @@ def _stop_bot_task(bot_key):
         return True
     return False
 
-async def _launch_bot_in_pyodide(bot_key, run_id, enterprise_id, entry_file, files_json, log_cb):
+async def _launch_bot_in_pyodide(bot_key, run_id, enterprise_id, entry_file, files_json, log_cb, vendor_zip_base64=""):
     global _CURRENT_BOT_KEY, _CURRENT_RUN_ID
     await _stop_bot_task_async(bot_key)
 
@@ -637,11 +650,28 @@ async def _launch_bot_in_pyodide(bot_key, run_id, enterprise_id, entry_file, fil
         shutil.rmtree(bot_dir, ignore_errors=True)
     os.makedirs(bot_dir, exist_ok=True)
 
+    # 1. Если передан предсобранный архив библиотек (vendor bundle из MoloDB)
+    site_packages_dir = os.path.join(bot_dir, "site-packages")
+    if vendor_zip_base64 and len(str(vendor_zip_base64).strip()) > 0:
+        try:
+            import base64, io, zipfile
+            raw_bytes = base64.b64decode(vendor_zip_base64)
+            with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                zf.extractall(site_packages_dir)
+            _emit_log(bot_key, f"📦 Распакован пакет предсобранных зависимостей ({len(raw_bytes)} байт)")
+        except Exception as e:
+            _emit_log(bot_key, f"⚠️ Ошибка распаковки вендорных зависимостей: {e}")
+
+    # 2. Распаковываем файлы кода самого бота
     for f in json.loads(files_json):
         p = os.path.join(bot_dir, f["path"])
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w", encoding="utf-8") as fh:
             fh.write(f["code"])
+
+    # 3. Настраиваем sys.path: в самом начале site-packages бота, затем bot_dir
+    if os.path.isdir(site_packages_dir) and site_packages_dir not in sys.path:
+        sys.path.insert(0, site_packages_dir)
 
     if bot_dir not in sys.path:
         sys.path.insert(0, bot_dir)
@@ -649,7 +679,7 @@ async def _launch_bot_in_pyodide(bot_key, run_id, enterprise_id, entry_file, fil
 
     for mod_name, mod_obj in list(sys.modules.items()):
         mod_file = getattr(mod_obj, "__file__", "") or ""
-        if mod_name in ("config", "watcher", "main", "bot") or str(mod_file).startswith("/home/pyodide/bots/"):
+        if mod_name in ("config", "watcher", "main", "bot", "handlers_callbacks", "keyboards") or str(mod_file).startswith("/home/pyodide/bots/"):
             del sys.modules[mod_name]
     importlib.invalidate_caches()
 
@@ -810,7 +840,8 @@ export async function startGatewayPythonBot(
                 bundle.enterpriseId,
                 entryFile,
                 JSON.stringify(allFiles),
-                (msg: string) => pushLog(msg)
+                (msg: string) => pushLog(msg),
+                bundle.vendorZipBase64 || ''
             )
 
             botState.status = 'running'
@@ -961,4 +992,64 @@ export async function initGatewayPythonBots() {
     } catch (err) {
         console.error('[Gateway Python Init Error]:', err)
     }
+}
+
+export async function ensureGatewayBotsAlive(): Promise<{ checked: number; revived: number }> {
+    let checked = 0
+    let revived = 0
+
+    try {
+        const endpointsCol = await getEndpoints()
+        const published = await endpointsCol.find({ enabled: true }).toArray()
+
+        for (const ep of published) {
+            if (!ep.enterpriseId || !ep.moduleId) continue
+            const key = botKey(ep.enterpriseId, String(ep.moduleId))
+            const existing = activeBots.get(key)
+
+            if (existing?.manuallyStopped || startingLocks.has(key)) continue
+
+            const bundle = ep.moduleBundle || await loadModuleBundleFromDb(ep.enterpriseId, String(ep.moduleId))
+            if (!bundle || bundle.format !== 'py') continue
+
+            const isBot = ep.isBot || isBotPythonCode(bundle.code, bundle.files)
+            if (!isBot) continue
+
+            checked++
+            if (!existing || existing.status !== 'running') {
+                revived++
+                bundleFingerprints.set(key, computeBundleHash(bundle))
+                await startGatewayPythonBot(bundle, ep.slug, ep.file)
+            }
+        }
+    } catch (err) {
+        console.error('[Gateway KeepAlive] Ошибка проверки ботов:', err)
+    }
+
+    return { checked, revived }
+}
+
+export function startGatewayKeepAlive(publicUrl?: string) {
+    if (keepAliveStarted) return
+    keepAliveStarted = true
+
+    const cleanUrl = (publicUrl || '').trim().replace(/\/+$/, '')
+
+    // Каждые 4 минуты (240 сек) будим внешний URL и проверяем состояние ботов
+    setInterval(async () => {
+        await ensureGatewayBotsAlive()
+
+        if (cleanUrl) {
+            try {
+                const res = await fetch(`${cleanUrl}/health`, {
+                    headers: { 'User-Agent': 'MoloFlow-KeepAlive/1.0' }
+                })
+                if (!res.ok) {
+                    console.warn(`[Gateway KeepAlive] HTTP ${res.status} при пинге ${cleanUrl}/health`)
+                }
+            } catch (e: any) {
+                console.warn('[Gateway KeepAlive] Ошибка пинга:', e?.message || e)
+            }
+        }
+    }, 4 * 60 * 1000)
 }

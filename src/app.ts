@@ -4,6 +4,7 @@ import cors from '@fastify/cors'
 import {publishRoutes} from './routes/publish.js'
 import {publicRoutes} from './routes/public.js'
 import {molodbRoutes} from './routes/molodb.js'
+import {ensureGatewayBotsAlive} from './plugins/pythonManager.js'
 
 export async function createApp() {
     const app = Fastify({
@@ -21,10 +22,15 @@ export async function createApp() {
     await app.register(publishRoutes)
     await app.register(publicRoutes)
 
-    app.get('/health', async () => ({
-        success: true,
-        service: 'MoloFlow Gateway',
-    }))
+    app.get('/health', async () => {
+        const bots = await ensureGatewayBotsAlive()
+        return {
+            success: true,
+            service: 'MoloFlow Gateway',
+            uptime: Math.floor(process.uptime()),
+            bots,
+        }
+    })
 
     return app
 }

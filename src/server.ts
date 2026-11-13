@@ -2,7 +2,7 @@
 import {createApp} from './app.js'
 import {env} from './config/env.js'
 import {connectDatabase} from './database/mongo.js'
-import {initGatewayPythonBots} from './plugins/pythonManager.js'
+import {initGatewayPythonBots, startGatewayKeepAlive} from './plugins/pythonManager.js'
 
 async function start() {
     await connectDatabase()
@@ -16,6 +16,7 @@ async function start() {
 
     console.log('MoloFlow Gateway started on port', env.PORT)
     await initGatewayPythonBots()
+    startGatewayKeepAlive(env.GATEWAY_PUBLIC_URL)
 }
 
 start().catch(error => {

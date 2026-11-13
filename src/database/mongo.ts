@@ -19,6 +19,7 @@ export interface GatewayModuleBundle {
     code: string
     files: GatewayModuleFile[]
     dependencies: Record<string, string>
+    vendorZipBase64?: string
 }
 
 export interface GatewayEndpoint {
