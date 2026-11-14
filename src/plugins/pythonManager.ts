@@ -9,7 +9,7 @@ import { ObjectId } from 'mongodb'
 import { env } from '../config/env.js'
 import { connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb } from '../database/mongo.js'
 import { createInternalDbToken, executeGatewayMoloDbOp } from '../routes/molodb.js'
-import { startDiscordGatewayBot, stopDiscordGatewayBot } from './discordManager.js'
+import { connectUniversalDiscord, disconnectUniversalDiscord, sendUniversalDiscordMessage } from './discordBridge.js'
 
 // Защита от EACCES на read-only серверных ФС (Vercel Serverless / AWS Lambda /var/task):
 // Pyodide при загрузке wheel пакетов пытается кэшировать их в node_modules/pyodide/.
@@ -671,6 +671,327 @@ class Dispatcher:
                 except Exception: pass
 `
 
+// ---------------------------------------------------------------------------
+// 3. discord.py universal shim for Pyodide via Node.js Gateway WebSocket Bridge
+// ---------------------------------------------------------------------------
+export const DISCORD_CLEAN_SOURCE = `# discord package for Pyodide
+import asyncio, inspect, json, logging, sys, traceback
+
+logger = logging.getLogger("discord")
+
+class _AttrDict:
+    def __init__(self, data=None):
+        data = data or {}
+        for k, v in data.items():
+            if isinstance(v, dict): setattr(self, k, _AttrDict(v))
+            elif isinstance(v, list): setattr(self, k, [_AttrDict(x) if isinstance(x, dict) else x for x in v])
+            else: setattr(self, k, v)
+        self._raw = data
+    def __getattr__(self, item): return None
+
+class User(_AttrDict):
+    @property
+    def id(self):
+        val = getattr(self, "_raw", {}).get("id")
+        try: return int(val)
+        except Exception: return val or 0
+    @property
+    def name(self): return str(getattr(self, "_raw", {}).get("username") or "")
+    @property
+    def global_name(self): return str(getattr(self, "_raw", {}).get("displayName") or getattr(self, "name", ""))
+    @property
+    def display_name(self): return self.global_name or self.name
+    def __eq__(self, other):
+        if not other: return False
+        oid = getattr(other, "id", None)
+        return oid is not None and str(self.id) == str(oid)
+    def __hash__(self):
+        return hash(str(self.id))
+    def __str__(self):
+        return self.display_name or self.name or str(self.id)
+
+class Channel(_AttrDict):
+    @property
+    def id(self):
+        val = getattr(self, "_raw", {}).get("id")
+        try: return int(val)
+        except Exception: return val or 0
+    @property
+    def name(self): return str(getattr(self, "_raw", {}).get("name") or f"Канал {self.id}")
+    def __eq__(self, other):
+        if not other: return False
+        oid = getattr(other, "id", None)
+        return oid is not None and str(self.id) == str(oid)
+    def __hash__(self):
+        return hash(str(self.id))
+    async def send(self, content=None, embed=None, embeds=None, **kwargs):
+        main_mod = sys.modules.get("__main__")
+        send_fn = getattr(main_mod, "gateway_discord_send", None)
+        if not send_fn: return None
+        payload = {}
+        if content: payload["content"] = str(content)
+        all_embeds = []
+        if embed: all_embeds.append(embed.to_dict() if hasattr(embed, "to_dict") else embed)
+        if embeds:
+            for e in embeds: all_embeds.append(e.to_dict() if hasattr(e, "to_dict") else e)
+        if all_embeds: payload["embeds"] = all_embeds
+        await send_fn(str(self.id), json.dumps(payload))
+
+class Thread(Channel): pass
+class DMChannel(Channel): pass
+
+class Embed:
+    def __init__(self, title=None, description=None, color=None, url=None, **kwargs):
+        self.title = title
+        self.description = description
+        self.color = color
+        self.url = url
+        self.fields = []
+        self.footer = None
+    def set_footer(self, text=None, icon_url=None):
+        self.footer = {"text": str(text) if text else None, "icon_url": icon_url}
+        return self
+    def add_field(self, name, value, inline=True):
+        self.fields.append({"name": str(name), "value": str(value), "inline": bool(inline)})
+        return self
+    def to_dict(self):
+        d = {}
+        if self.title is not None: d["title"] = str(self.title)
+        if self.description is not None: d["description"] = str(self.description)
+        if self.color is not None:
+            try: d["color"] = int(self.color)
+            except Exception: pass
+        if self.url: d["url"] = str(self.url)
+        if self.fields: d["fields"] = self.fields
+        if self.footer: d["footer"] = self.footer
+        return d
+
+class Message:
+    def __init__(self, raw, client=None):
+        raw = raw or {}
+        self._raw = raw
+        self.client = client
+        self.id = raw.get("id", "")
+        self.content = raw.get("content", "")
+        self.author = User(raw.get("author") or {})
+        ch_raw = raw.get("channel") or {}
+        self.channel = DMChannel(ch_raw) if ch_raw.get("type") == "private" else Channel(ch_raw)
+        self.guild = _AttrDict(raw.get("guild") or {}) if raw.get("guild") else None
+        self.reference = _AttrDict(raw.get("reference") or {}) if raw.get("reference") else None
+        self.mentions = [User(m) for m in (raw.get("mentions") or []) if isinstance(m, dict)]
+
+    async def reply(self, content=None, embed=None, embeds=None, **kwargs):
+        if not self.channel: return None
+        main_mod = sys.modules.get("__main__")
+        send_fn = getattr(main_mod, "gateway_discord_send", None)
+        if not send_fn: return None
+        payload = {}
+        if content: payload["content"] = str(content)
+        all_embeds = []
+        if embed: all_embeds.append(embed.to_dict() if hasattr(embed, "to_dict") else embed)
+        if embeds:
+            for e in embeds: all_embeds.append(e.to_dict() if hasattr(e, "to_dict") else e)
+        if all_embeds: payload["embeds"] = all_embeds
+        if self.id: payload["reply"] = {"messageReference": str(self.id)}
+        return await send_fn(str(self.channel.id), json.dumps(payload))
+
+class InteractionResponse:
+    def __init__(self, interaction):
+        self.interaction = interaction
+    async def send_message(self, content=None, embed=None, embeds=None, view=None, ephemeral=False, **kwargs):
+        payload = {"ephemeral": bool(ephemeral)}
+        if content: payload["content"] = str(content)
+        all_embeds = []
+        if embed: all_embeds.append(embed.to_dict() if hasattr(embed, "to_dict") else embed)
+        if embeds:
+            for e in embeds: all_embeds.append(e.to_dict() if hasattr(e, "to_dict") else e)
+        if all_embeds: payload["embeds"] = all_embeds
+        self.interaction._reply_data = payload
+        return payload
+    async def edit_message(self, content=None, embed=None, embeds=None, view=None, **kwargs):
+        return await self.send_message(content=content, embed=embed, embeds=embeds, view=view, **kwargs)
+    async def send_modal(self, modal): pass
+
+class Interaction:
+    def __init__(self, raw, client=None):
+        raw = raw or {}
+        self._raw = raw
+        self.client = client
+        self.id = raw.get("id", "")
+        self.command_name = raw.get("commandName", "")
+        self.custom_id = raw.get("customId", "")
+        self.channel_id = raw.get("channelId", "")
+        self.channel = Channel(raw.get("channel") or {})
+        self.user = User(raw.get("user") or {})
+        self.guild = _AttrDict(raw.get("guild") or {}) if raw.get("guild") else None
+        self.response = InteractionResponse(self)
+        self._reply_data = None
+
+class CommandTree:
+    def __init__(self, client):
+        self.client = client
+        self._commands = {}
+    def command(self, name=None, description=""):
+        def decorator(fn):
+            cmd_name = str(name or fn.__name__).lower()
+            self._commands[cmd_name] = {
+                "name": cmd_name,
+                "description": description or f"Command {cmd_name}",
+                "handler": fn
+            }
+            return fn
+        return decorator
+    def copy_global_to(self, guild=None): pass
+    async def sync(self, guild=None): pass
+    def get_commands_metadata(self):
+        return [{"name": v["name"], "description": v["description"]} for v in self._commands.values()]
+
+class Client:
+    def __init__(self, intents=None, **kwargs):
+        self.intents = intents
+        self.tree = CommandTree(self)
+        self._events = {}
+        self.user = None
+        self._session_key = None
+
+    def event(self, fn):
+        self._events[fn.__name__] = fn
+        return fn
+
+    async def _call_event(self, event_name, *args):
+        fn = self._events.get(event_name)
+        if fn:
+            try:
+                res = fn(*args)
+                if inspect.isawaitable(res): await res
+            except Exception as e:
+                logger.error(f"Error in discord event {event_name}: {e}\\n{traceback.format_exc()}")
+
+    async def _handle_gateway_event(self, event_type, raw_json):
+        data = json.loads(raw_json or "{}")
+        if event_type == "ready":
+            self.user = User(data)
+            await self._call_event("on_ready")
+            return None
+        if event_type == "message":
+            msg = Message(data, client=self)
+            await self._call_event("on_message", msg)
+            return None
+        if event_type == "interaction":
+            interaction = Interaction(data, client=self)
+            if data.get("type") == "command":
+                cmd_name = str(data.get("commandName", "")).lower()
+                cmd_info = self.tree._commands.get(cmd_name)
+                if cmd_info:
+                    handler = cmd_info["handler"]
+                    res = handler(interaction)
+                    if inspect.isawaitable(res): await res
+                return json.dumps(interaction._reply_data or {})
+            elif data.get("type") == "button":
+                return json.dumps(interaction._reply_data or {})
+        return None
+
+    def get_channel(self, channel_id): return Channel({"id": str(channel_id)})
+    async def fetch_channel(self, channel_id): return Channel({"id": str(channel_id)})
+
+    async def start(self, token):
+        self._session_key = f"bot_{id(self)}"
+        main_mod = sys.modules.get("__main__")
+        connect_fn = getattr(main_mod, "gateway_discord_connect", None)
+        if not connect_fn:
+            raise RuntimeError("gateway_discord_connect bridge not found")
+
+        main_mod._ACTIVE_DISCORD_CLIENT = self
+        commands_meta = self.tree.get_commands_metadata()
+
+        await connect_fn(
+            self._session_key,
+            str(token),
+            json.dumps(commands_meta)
+        )
+
+        while True:
+            await asyncio.sleep(3600)
+
+    async def close(self):
+        main_mod = sys.modules.get("__main__")
+        disc_fn = getattr(main_mod, "gateway_discord_disconnect", None)
+        if disc_fn and self._session_key:
+            await disc_fn(self._session_key)
+
+class CommandsBot(Client):
+    def __init__(self, command_prefix="!", intents=None, **kwargs):
+        super().__init__(intents=intents, **kwargs)
+        self.command_prefix = command_prefix
+
+Bot = CommandsBot
+
+class Intents:
+    @classmethod
+    def default(cls): return cls()
+    def __init__(self):
+        self.message_content = True
+        self.guilds = True
+
+class Object:
+    def __init__(self, id): self.id = id
+
+class ButtonStyle:
+    primary = 1
+    secondary = 2
+    success = 3
+    danger = 4
+
+class View:
+    def __init__(self, timeout=None):
+        self.timeout = timeout
+        self.children = []
+    def add_item(self, item):
+        self.children.append(item)
+        return self
+
+class Button:
+    def __init__(self, label=None, style=None, custom_id=None, url=None, row=0, callback=None, **kwargs):
+        self.label = label
+        self.style = style
+        self.custom_id = custom_id or label
+        self.url = url
+        self.row = row
+        self.callback = callback
+
+class Select:
+    def __init__(self, placeholder=None, min_values=1, max_values=1, options=None, row=0, **kwargs):
+        self.placeholder = placeholder
+        self.min_values = min_values
+        self.max_values = max_values
+        self.options = options or []
+        self.row = row
+
+class SelectOption:
+    def __init__(self, label, value, description=None, **kwargs):
+        self.label = label
+        self.value = value
+        self.description = description
+
+class Modal:
+    def __init__(self, title=""):
+        self.title = title
+        self.children = []
+    def add_item(self, item):
+        self.children.append(item)
+        return self
+
+class TextInput:
+    def __init__(self, label="", placeholder="", required=True, max_length=120, **kwargs):
+        self.label = label
+        self.placeholder = placeholder
+        self.required = required
+        self.max_length = max_length
+        self.value = ""
+
+class AppCommands: pass
+`
+
 const GATEWAY_PYODIDE_BOOTSTRAP = `
 import asyncio, importlib, inspect, json, logging, os, shutil, socket, sys, traceback
 
@@ -700,9 +1021,20 @@ class _BotLogHandler(logging.Handler):
         for k in list(_BOT_LOGGERS.keys()):
             _emit_log(k, msg)
 
-def _setup_gateway_base(molodb_code, aiogram_code):
+_ACTIVE_DISCORD_CLIENT = None
+
+async def _dispatch_discord_event_from_gateway(event_type, raw_json):
+    global _ACTIVE_DISCORD_CLIENT
+    if _ACTIVE_DISCORD_CLIENT and hasattr(_ACTIVE_DISCORD_CLIENT, "_handle_gateway_event"):
+        return await _ACTIVE_DISCORD_CLIENT._handle_gateway_event(event_type, raw_json)
+    return None
+
+def _setup_gateway_base(molodb_code, aiogram_code, discord_code):
     site_dir = "/home/pyodide/gateway_site"
     os.makedirs(os.path.join(site_dir, "aiogram", "client", "session"), exist_ok=True)
+    os.makedirs(os.path.join(site_dir, "discord", "ext", "commands"), exist_ok=True)
+    os.makedirs(os.path.join(site_dir, "discord", "ui"), exist_ok=True)
+    os.makedirs(os.path.join(site_dir, "discord", "app_commands"), exist_ok=True)
 
     with open(os.path.join(site_dir, "moloflow_db.py"), "w", encoding="utf-8") as f:
         f.write(molodb_code)
@@ -720,6 +1052,17 @@ def _setup_gateway_base(molodb_code, aiogram_code):
         f.write("")
     with open(os.path.join(site_dir, "aiogram", "client", "session", "aiohttp.py"), "w", encoding="utf-8") as f:
         f.write("from aiogram import AiohttpSession\\n")
+
+    with open(os.path.join(site_dir, "discord", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write(discord_code)
+    with open(os.path.join(site_dir, "discord", "ext", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("")
+    with open(os.path.join(site_dir, "discord", "ext", "commands", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("from discord import Bot, CommandsBot\\n")
+    with open(os.path.join(site_dir, "discord", "ui", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("from discord import View, Button, ButtonStyle, Select, SelectOption, Modal, TextInput\\n")
+    with open(os.path.join(site_dir, "discord", "app_commands", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("from discord import AppCommands, CommandTree\\n")
 
     if site_dir not in sys.path:
         sys.path.insert(0, site_dir)
@@ -889,12 +1232,72 @@ async function getGatewayPyodide() {
                 return await res.text()
             })
 
+            py.globals.set('gateway_discord_connect', async (sessionKey: string, token: string, commandsJson: string) => {
+                let commands = []
+                if (commandsJson) {
+                    try { commands = JSON.parse(commandsJson) } catch {}
+                }
+                return await connectUniversalDiscord(
+                    sessionKey,
+                    token,
+                    async (rawUser) => {
+                        try {
+                            await py.globals.get('_dispatch_discord_event_from_gateway')('ready', JSON.stringify(rawUser))
+                        } catch (e: any) {
+                            console.error('[Gateway] Error dispatching discord ready:', e?.message || e)
+                        }
+                    },
+                    async (rawMsg) => {
+                        try {
+                            await py.globals.get('_dispatch_discord_event_from_gateway')('message', JSON.stringify(rawMsg))
+                        } catch (e: any) {
+                            console.error('[Gateway] Error dispatching discord message:', e?.message || e)
+                        }
+                    },
+                    async (rawInteraction) => {
+                        try {
+                            const resStr = await py.globals.get('_dispatch_discord_event_from_gateway')('interaction', JSON.stringify(rawInteraction))
+                            if (resStr) {
+                                try { return JSON.parse(resStr) } catch { return { content: String(resStr) } }
+                            }
+                        } catch (e: any) {
+                            console.error('[Gateway] Error dispatching discord interaction:', e?.message || e)
+                        }
+                        return null
+                    },
+                    commands
+                )
+            })
+
+            py.globals.set('gateway_discord_disconnect', async (sessionKey: string) => {
+                disconnectUniversalDiscord(sessionKey)
+            })
+
+            py.globals.set('gateway_discord_send', async (channelId: string, payloadOrContent: any, maybeEmbedJson?: any) => {
+                let payload: any = {}
+                if (maybeEmbedJson !== undefined && maybeEmbedJson !== null && maybeEmbedJson !== '') {
+                    let embedObj: any = null
+                    try { embedObj = typeof maybeEmbedJson === 'string' ? JSON.parse(maybeEmbedJson) : maybeEmbedJson } catch {}
+                    if (payloadOrContent) payload.content = String(payloadOrContent)
+                    if (embedObj) payload.embeds = Array.isArray(embedObj) ? embedObj : [embedObj]
+                } else if (typeof payloadOrContent === 'string') {
+                    try {
+                        payload = JSON.parse(payloadOrContent)
+                    } catch {
+                        payload = { content: payloadOrContent }
+                    }
+                } else if (typeof payloadOrContent === 'object' && payloadOrContent !== null) {
+                    payload = payloadOrContent
+                }
+                return await sendUniversalDiscordMessage(channelId, payload)
+            })
+
             py.globals.set('gateway_check_lock', async (bKey: string, rId: string) => {
                 return await isBotLockOwner(String(bKey), String(rId))
             })
 
             await py.runPythonAsync(GATEWAY_PYODIDE_BOOTSTRAP)
-            py.globals.get('_setup_gateway_base')(MOLOFLOW_DB_PY_SOURCE, AIOGRAM_CLEAN_SOURCE)
+            py.globals.get('_setup_gateway_base')(MOLOFLOW_DB_PY_SOURCE, AIOGRAM_CLEAN_SOURCE, DISCORD_CLEAN_SOURCE)
             return py
         })().catch((err) => {
             pyodideInstancePromise = null
@@ -1219,11 +1622,6 @@ export async function startGatewayPythonBot(
                 }
 
                 spawnNative()
-                try {
-                    await startDiscordGatewayBot(bundle.enterpriseId, bundle.moduleId, bundle, pushLog)
-                } catch (dcErr: any) {
-                    pushLog(`[Discord] Ошибка сессии Discord: ${dcErr?.message || dcErr}`)
-                }
                 return botState
             } catch (err: any) {
                 botState.status = 'error'
@@ -1265,11 +1663,6 @@ export async function startGatewayPythonBot(
 
             botState.status = 'running'
             pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid})`)
-            try {
-                await startDiscordGatewayBot(bundle.enterpriseId, bundle.moduleId, bundle, pushLog)
-            } catch (dcErr: any) {
-                pushLog(`[Discord] Ошибка сессии Discord: ${dcErr?.message || dcErr}`)
-            }
             return botState
         } catch (err: any) {
             botState.status = 'error'
@@ -1288,7 +1681,7 @@ export async function startGatewayPythonBot(
 export async function stopGatewayPythonBot(enterpriseId: string, moduleId: string): Promise<boolean> {
     const key = botKey(enterpriseId, moduleId)
     try {
-        await stopDiscordGatewayBot(enterpriseId, moduleId)
+        disconnectUniversalDiscord(key)
     } catch {}
     const existing = activeBots.get(key)
     if (existing) {
@@ -1406,7 +1799,7 @@ export async function initGatewayPythonBots() {
 
         for (const ep of published) {
             if (!ep.enterpriseId || !ep.moduleId) continue
-            const bundle = ep.moduleBundle || await loadModuleBundleFromDb(ep.enterpriseId, ep.moduleId)
+            const bundle = (await loadModuleBundleFromDb(ep.enterpriseId, ep.moduleId)) || ep.moduleBundle
             if (!bundle || bundle.format !== 'py') continue
 
             if (ep.isBot || isBotPythonCode(bundle.code, bundle.files)) {
@@ -1436,7 +1829,7 @@ export async function ensureGatewayBotsAlive(): Promise<{ checked: number; reviv
 
             if (existing?.manuallyStopped || startingLocks.has(key)) continue
 
-            const bundle = ep.moduleBundle || await loadModuleBundleFromDb(ep.enterpriseId, String(ep.moduleId))
+            const bundle = (await loadModuleBundleFromDb(ep.enterpriseId, String(ep.moduleId))) || ep.moduleBundle
             if (!bundle || bundle.format !== 'py') continue
 
             const isBot = ep.isBot || isBotPythonCode(bundle.code, bundle.files)
