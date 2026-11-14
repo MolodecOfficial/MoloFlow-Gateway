@@ -1,9 +1,13 @@
 // src/plugins/pythonManager.ts
-import {type ChildProcessWithoutNullStreams, spawnSync} from 'node:child_process'
+import {type ChildProcessWithoutNullStreams, spawn, spawnSync} from 'node:child_process'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import os from 'node:os'
 import crypto from 'node:crypto'
 import {ObjectId} from 'mongodb'
+import {env} from '../config/env.js'
 import {connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
-import {executeGatewayMoloDbOp} from '../routes/molodb.js'
+import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js'
 
 export interface ManagedPythonBot {
     key: string
@@ -134,10 +138,12 @@ export async function loadModuleBundleFromDb(enterpriseId: string, moduleId: str
 }
 
 // ---------------------------------------------------------------------------
-// 1. MoloDB-клиент с ПРЯМЫМ async-вызовом (без asyncio.to_thread и stack switching!)
+// 1. MoloDB-клиент (Direct async bridge в Pyodide + Native HTTP в Node/Python process)
 // ---------------------------------------------------------------------------
 export const MOLOFLOW_DB_PY_SOURCE = `# moloflow_db.py
+import asyncio
 import json
+import os
 import sys
 
 class MoloDBError(Exception):
@@ -158,18 +164,42 @@ class Collection:
     async def _acall(self, body):
         main_mod = sys.modules.get("__main__")
         bridge_fn = getattr(main_mod, "gateway_db_op", None)
-        if not bridge_fn:
-            raise MoloDBError("gateway_db_op bridge not found")
-        raw = await bridge_fn(
-            self._client.enterprise,
-            self._db,
-            self._name,
-            json.dumps(body, ensure_ascii=False)
-        )
-        res = json.loads(str(raw) or "{}")
-        if not res.get("success", True):
-            raise MoloDBError(res.get("message") or "MoloDB Error")
-        return res
+        if bridge_fn:
+            raw = await bridge_fn(
+                self._client.enterprise,
+                self._db,
+                self._name,
+                json.dumps(body, ensure_ascii=False)
+            )
+            res = json.loads(str(raw) or "{}")
+            if not res.get("success", True):
+                raise MoloDBError(res.get("message") or "MoloDB Error")
+            return res
+
+        # Native Python HTTP fallback
+        url = (os.environ.get("MOLO_API_URL") or "http://127.0.0.1:4000").rstrip("/")
+        token = os.environ.get("MOLO_DB_TOKEN", "")
+        ent = self._client.enterprise or os.environ.get("MOLO_ENTERPRISE_ID", "")
+
+        def _do_http():
+            import urllib.request, urllib.error
+            from urllib.parse import quote
+            req = urllib.request.Request(
+                f"{url}/api/v1/internal/molodb/{quote(str(ent), safe='')}/{quote(str(self._db), safe='')}/{quote(str(self._name), safe='')}",
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "x-molo-db-token": token},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25) as res:
+                    return json.loads(res.read().decode("utf-8"))
+            except Exception as e:
+                raise MoloDBError(f"MoloDB error: {e}") from None
+
+        return await asyncio.to_thread(_do_http)
+
+    def _call(self, body):
+        return asyncio.run(self._acall(body))
 
     async def afind(self, filter=None, sort=None, limit=50, skip=0, search=None):
         body = {"op": "find", "filter": filter or {}, "limit": limit, "skip": skip, "withTotal": False}
@@ -178,11 +208,24 @@ class Collection:
         r = await self._acall(body)
         return r.get("items", [])
 
+    def find(self, *a, **k):
+        body = {"op": "find", "filter": a[0] if a else k.get("filter", {}), "limit": k.get("limit", 50), "skip": k.get("skip", 0), "withTotal": False}
+        if "sort" in k: body["sort"] = k["sort"]
+        if "search" in k: body["search"] = k["search"]
+        return self._call(body).get("items", [])
+
     async def apage(self, filter=None, sort=None, limit=50, skip=0, search=None):
         body = {"op": "find", "filter": filter or {}, "limit": limit, "skip": skip}
         if sort: body["sort"] = sort
         if search: body["search"] = search
         r = await self._acall(body)
+        return {"items": r.get("items", []), "total": r.get("total"), "limit": r.get("limit"), "skip": r.get("skip")}
+
+    def page(self, filter=None, sort=None, limit=50, skip=0, search=None):
+        body = {"op": "find", "filter": filter or {}, "limit": limit, "skip": skip}
+        if sort: body["sort"] = sort
+        if search: body["search"] = search
+        r = self._call(body)
         return {"items": r.get("items", []), "total": r.get("total"), "limit": r.get("limit"), "skip": r.get("skip")}
 
     async def afind_one(self, filter=None, sort=None):
@@ -191,21 +234,38 @@ class Collection:
         r = await self._acall(body)
         return r.get("item")
 
+    def find_one(self, filter=None, sort=None):
+        body = {"op": "findOne", "filter": filter or {}}
+        if sort: body["sort"] = sort
+        return self._call(body).get("item")
+
     async def aget(self, id):
         r = await self._acall({"op": "get", "id": id})
         return r.get("item")
+
+    def get(self, id):
+        return self._call({"op": "get", "id": id}).get("item")
 
     async def acount(self, filter=None):
         r = await self._acall({"op": "count", "filter": filter or {}})
         return r.get("count", 0)
 
+    def count(self, filter=None):
+        return self._call({"op": "count", "filter": filter or {}}).get("count", 0)
+
     async def ainsert(self, doc):
         r = await self._acall({"op": "insert", "doc": doc})
         return r.get("item")
 
+    def insert(self, doc):
+        return self._call({"op": "insert", "doc": doc}).get("item")
+
     async def ainsert_many(self, docs):
         r = await self._acall({"op": "insertMany", "docs": docs})
         return r.get("items", [])
+
+    def insert_many(self, docs):
+        return self._call({"op": "insertMany", "docs": docs}).get("items", [])
 
     async def aupdate(self, target, patch=None, inc=None, unset=None, many=False, upsert=False):
         body = {"op": "update", "patch": patch or {}, "many": many, "upsert": upsert, **self._target(target)}
@@ -215,13 +275,31 @@ class Collection:
         r.pop("success", None)
         return r
 
+    def update(self, target, patch=None, inc=None, unset=None, many=False, upsert=False):
+        body = {"op": "update", "patch": patch or {}, "many": many, "upsert": upsert, **self._target(target)}
+        if inc: body["inc"] = inc
+        if unset: body["unset"] = unset
+        r = self._call(body)
+        r.pop("success", None)
+        return r
+
     async def adelete(self, target, many=False):
         r = await self._acall({"op": "delete", "many": many, **self._target(target)})
         r.pop("success", None)
         return r
 
+    def delete(self, target, many=False):
+        r = self._call({"op": "delete", "many": many, **self._target(target)})
+        r.pop("success", None)
+        return r
+
     async def aclear(self):
         r = await self._acall({"op": "delete", "filter": {}, "many": True, "all": True})
+        r.pop("success", None)
+        return r
+
+    def clear(self):
+        r = self._call({"op": "delete", "filter": {}, "many": True, "all": True})
         r.pop("success", None)
         return r
 
@@ -237,8 +315,10 @@ class Database:
         return self.collection(name)
 
 class MoloDB:
-    def __init__(self):
-        self.enterprise = ""
+    def __init__(self, url=None, token=None, enterprise=None):
+        self.url = (url or os.environ.get("MOLO_API_URL") or "http://127.0.0.1:4000").rstrip("/")
+        self.token = token or os.environ.get("MOLO_DB_TOKEN", "")
+        self.enterprise = enterprise or os.environ.get("MOLO_ENTERPRISE_ID", "")
 
     def configure(self, ent_id):
         self.enterprise = str(ent_id or "")
@@ -775,6 +855,215 @@ async function getGatewayPyodide() {
     return pyodideInstancePromise
 }
 
+export const PY_RUNNER_WRAPPER = `# _molo_runner.py
+import asyncio
+import inspect
+import json
+import os
+import sys
+import traceback
+
+work_dir = os.path.abspath(os.path.dirname(__file__))
+if work_dir not in sys.path:
+    sys.path.insert(0, work_dir)
+
+entry_file = os.environ.get("MOLO_ENTRY_FILE", "main.py")
+is_daemon = os.environ.get("MOLO_IS_DAEMON", "0") == "1"
+
+async def _run():
+    target = os.path.join(work_dir, entry_file)
+    with open(target, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    import moloflow_db
+    ent_id = os.environ.get("MOLO_ENTERPRISE_ID", "")
+    moloflow_db.db.configure(ent_id)
+
+    ns = {"__name__": "__molo_runner__", "__file__": target, "db": moloflow_db.db}
+    code = compile(source, target, "exec")
+    exec(code, ns)
+
+    fn = ns.get("main") or ns.get("handler") or ns.get("run")
+    if fn and callable(fn):
+        sig = inspect.signature(fn)
+        res = fn({}) if len(sig.parameters) > 0 else fn()
+        if inspect.isawaitable(res):
+            await res
+    elif is_daemon:
+        while True:
+            await asyncio.sleep(3600)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(_run())
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"CRITICAL ERROR in runner: {e}", file=sys.stderr)
+        traceback.print_exc()
+        sys.exit(1)
+`
+
+async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride?: string): Promise<{
+    workDir: string
+    entryFile: string
+}> {
+    const baseDir = path.join(os.tmpdir(), 'moloflow_gateway_py', `${bundle.enterpriseId}_${bundle.moduleId}`)
+    await fs.mkdir(baseDir, {recursive: true})
+
+    const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
+    await fs.writeFile(path.join(baseDir, mainFileName), bundle.code || '', 'utf8')
+
+    if (mainFileName !== 'main.py') {
+        await fs.writeFile(path.join(baseDir, 'main.py'), bundle.code || '', 'utf8')
+    }
+
+    for (const f of bundle.files || []) {
+        const rel = normalizePyFileName(f.path || f.name, f.format || 'py')
+        if (rel.includes('..')) continue
+        const fullPath = path.join(baseDir, rel)
+        await fs.mkdir(path.dirname(fullPath), {recursive: true})
+        await fs.writeFile(fullPath, f.code || '', 'utf8')
+    }
+
+    await fs.writeFile(path.join(baseDir, 'moloflow_db.py'), MOLOFLOW_DB_PY_SOURCE, 'utf8')
+    await fs.writeFile(path.join(baseDir, '_molo_runner.py'), PY_RUNNER_WRAPPER, 'utf8')
+
+    const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
+    return {workDir: baseDir, entryFile}
+}
+
+const installedNativeDependencies = new Set<string>()
+
+async function installNativeDependencies(
+    pyBin: string,
+    deps: Record<string, string> | Map<string, string> | undefined | null,
+    pushLog: (msg: string) => void
+) {
+    if (!deps) return
+    const entries = deps instanceof Map ? Array.from(deps.entries()) : Object.entries(deps)
+    if (!entries.length) return
+
+    const IGNORED = new Set([
+        'moloflow_db', 'sys', 'os', 'asyncio', 'json', 'logging',
+        'typing', 're', 'datetime', 'time', 'math', 'collections',
+        'inspect', 'traceback', 'dataclasses', 'pathlib'
+    ])
+
+    const toInstall: string[] = []
+    for (const [rawPkg, rawVer] of entries) {
+        const pkg = String(rawPkg || '').trim()
+        if (!pkg) continue
+        const pkgLower = pkg.toLowerCase()
+        if (IGNORED.has(pkgLower)) continue
+
+        let spec = pkg
+        const ver = String(rawVer || '').trim()
+        if (ver && ver !== 'latest' && ver !== '*') {
+            if (/^[0-9]/.test(ver)) {
+                spec = `${pkg}==${ver}`
+            } else if (ver.startsWith('^')) {
+                spec = `${pkg}>=${ver.slice(1)}`
+            } else if (ver.startsWith('~')) {
+                spec = `${pkg}~=${ver.slice(1)}`
+            } else {
+                spec = `${pkg}${ver}`
+            }
+        }
+
+        if (installedNativeDependencies.has(spec.toLowerCase()) || installedNativeDependencies.has(pkgLower)) {
+            continue
+        }
+        toInstall.push(spec)
+    }
+
+    if (!toInstall.length) return
+
+    pushLog(`[Gateway] Проверка и установка зависимостей на сервере (${toInstall.join(', ')})...`)
+    try {
+        const res = spawnSync(pyBin, ['-m', 'pip', 'install', '--quiet', ...toInstall], {
+            encoding: 'utf-8',
+            timeout: 180000
+        })
+        if (res.status === 0) {
+            toInstall.forEach(s => {
+                installedNativeDependencies.add(s.toLowerCase())
+                installedNativeDependencies.add(s.split(/[=<>~]/)[0].toLowerCase())
+            })
+            pushLog(`[Gateway] Зависимости (${toInstall.join(', ')}) успешно установлены на сервере.`)
+        } else {
+            pushLog(`[Gateway] Предупреждение pip: ${res.stderr || res.stdout || 'код возврата ' + res.status}`)
+        }
+    } catch (e: any) {
+        pushLog(`[Gateway] Ошибка запуска pip: ${e?.message || e}`)
+    }
+}
+
+const installedPyodidePackages = new Set<string>()
+let micropipPromise: Promise<any> | null = null
+
+async function getMicropip(py: any) {
+    if (!micropipPromise) {
+        micropipPromise = (async () => {
+            await py.loadPackage('micropip')
+            return py.pyimport('micropip')
+        })()
+    }
+    return micropipPromise
+}
+
+export async function installPyodideDependencies(
+    py: any,
+    deps: Record<string, string> | Map<string, string> | undefined | null,
+    pushLog: (msg: string) => void
+) {
+    if (!deps) return
+    const entries = deps instanceof Map ? Array.from(deps.entries()) : Object.entries(deps)
+    if (!entries.length) return
+
+    const IGNORED = new Set([
+        'aiogram', 'moloflow_db', 'sys', 'os', 'asyncio', 'json', 'logging',
+        'typing', 're', 'datetime', 'time', 'math', 'collections', 'inspect',
+        'traceback', 'dataclasses', 'pathlib'
+    ])
+
+    for (const [rawPkg, rawVer] of entries) {
+        const pkg = String(rawPkg || '').trim()
+        if (!pkg) continue
+        const pkgLower = pkg.toLowerCase()
+        if (IGNORED.has(pkgLower)) continue
+
+        let spec = pkg
+        const ver = String(rawVer || '').trim()
+        if (ver && ver !== 'latest' && ver !== '*') {
+            if (/^[0-9]/.test(ver)) {
+                spec = `${pkg}==${ver}`
+            } else if (ver.startsWith('^')) {
+                spec = `${pkg}>=${ver.slice(1)}`
+            } else if (ver.startsWith('~')) {
+                spec = `${pkg}~=${ver.slice(1)}`
+            } else {
+                spec = `${pkg}${ver}`
+            }
+        }
+
+        if (installedPyodidePackages.has(spec.toLowerCase()) || installedPyodidePackages.has(pkgLower)) {
+            continue
+        }
+
+        try {
+            pushLog(`[Gateway] Установка зависимости «${spec}» в Pyodide...`)
+            const micropip = await getMicropip(py)
+            await micropip.install(spec)
+            installedPyodidePackages.add(spec.toLowerCase())
+            installedPyodidePackages.add(pkgLower)
+            pushLog(`[Gateway] Зависимость «${spec}» успешно установлена в Pyodide.`)
+        } catch (err: any) {
+            pushLog(`[Gateway] Предупреждение установки «${spec}»: ${err?.message || err}`)
+        }
+    }
+}
+
 function botKey(enterpriseId: string, moduleId: string) {
     return `${enterpriseId}_${moduleId}`
 }
@@ -796,6 +1085,7 @@ export async function startGatewayPythonBot(
         const runId = crypto.randomUUID()
         await acquireBotLock(key, runId)
 
+        const pyBin = findPythonExecutable()
         const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
         const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
 
@@ -806,7 +1096,7 @@ export async function startGatewayPythonBot(
             enterpriseId: bundle.enterpriseId,
             slug,
             name: bundle.name,
-            engine: 'node-pyodide',
+            engine: pyBin ? 'native-python' : 'node-pyodide',
             pid: Math.floor(4000 + Math.random() * 5000),
             status: 'running',
             startedAt: Date.now(),
@@ -825,10 +1115,76 @@ export async function startGatewayPythonBot(
 
         activeBots.set(key, botState)
 
+        // =========================================================================
+        // ВАРИАНТ 1: Если на сервере хостинга установлен Python 3 (Native Process)
+        // Полная поддержка discord.py, persistent WebSocket, TLS, aiogram и C-библиотек
+        // =========================================================================
+        if (pyBin) {
+            try {
+                await installNativeDependencies(pyBin, bundle.dependencies, pushLog)
+                const {workDir, entryFile: nativeEntry} = await prepareNativeWorkspace(bundle, entryOverride)
+                const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
+                const gatewayApiUrl = `http://127.0.0.1:${env.PORT}`
+
+                const spawnNative = () => {
+                    if (botState.manuallyStopped) return
+                    const child = spawn(pyBin, ['-u', path.join(workDir, '_molo_runner.py')], {
+                        cwd: workDir,
+                        env: {
+                            ...process.env,
+                            PYTHONIOENCODING: 'utf-8',
+                            PYTHONUNBUFFERED: '1',
+                            MOLO_API_URL: gatewayApiUrl,
+                            MOLO_DB_TOKEN: dbToken,
+                            MOLO_ENTERPRISE_ID: bundle.enterpriseId,
+                            MOLO_ENTRY_FILE: nativeEntry,
+                            MOLO_IS_DAEMON: '1'
+                        }
+                    })
+
+                    botState.process = child
+                    botState.pid = child.pid
+                    botState.status = 'running'
+                    pushLog(`[Gateway] Бот «${bundle.name}» запущен на сервере (native-python: ${pyBin}, PID: ${child.pid})`)
+
+                    child.stdout.on('data', (c) => String(c).split('\n').forEach(pushLog))
+                    child.stderr.on('data', (c) => String(c).split('\n').forEach(pushLog))
+                    child.on('exit', (code) => {
+                        if (botState.manuallyStopped || activeBots.get(key) !== botState) {
+                            botState.status = 'stopped'
+                            return
+                        }
+                        pushLog(`[Gateway] Процесс бота завершился (код: ${code}). Перезапуск через 5с...`)
+                        setTimeout(async () => {
+                            if (!botState.manuallyStopped && activeBots.get(key) === botState) {
+                                const isOwner = await isBotLockOwner(key, runId)
+                                if (isOwner) {
+                                    spawnNative()
+                                }
+                            }
+                        }, 5000)
+                    })
+                }
+
+                spawnNative()
+                return botState
+            } catch (err: any) {
+                botState.status = 'error'
+                botState.lastError = err?.message || String(err)
+                pushLog(`[Gateway] ERROR запуска бота на сервере: ${botState.lastError}`)
+                return botState
+            }
+        }
+
+        // =========================================================================
+        // ВАРИАНТ 2: node-pyodide fallback (если на сервере нет установленного python3)
+        // =========================================================================
         try {
             const py = await getGatewayPyodide()
             py.setStdout({batched: (s: string) => pushLog(s)})
             py.setStderr({batched: (s: string) => pushLog(s)})
+
+            await installPyodideDependencies(py, bundle.dependencies, pushLog)
 
             const allFiles = [
                 {path: mainFileName, code: bundle.code || ''},
