@@ -1,14 +1,14 @@
 // src/plugins/pythonManager.ts
-import {type ChildProcessWithoutNullStreams, spawn, spawnSync} from 'node:child_process'
+import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import nodeFs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
-import {ObjectId} from 'mongodb'
-import {env} from '../config/env.js'
-import {connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
-import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js'
+import { ObjectId } from 'mongodb'
+import { env } from '../config/env.js'
+import { connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb } from '../database/mongo.js'
+import { createInternalDbToken, executeGatewayMoloDbOp } from '../routes/molodb.js'
 
 // Защита от EACCES на read-only серверных ФС (Vercel Serverless / AWS Lambda /var/task):
 // Pyodide при загрузке wheel пакетов пытается кэшировать их в node_modules/pyodide/.
@@ -16,7 +16,7 @@ import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js
 try {
     const origPromisesWriteFile = nodeFs.promises.writeFile
     // @ts-ignore
-    nodeFs.promises.writeFile = async function(file: any, data: any, options: any) {
+    nodeFs.promises.writeFile = async function (file: any, data: any, options: any) {
         try {
             return await origPromisesWriteFile.call(this, file, data, options)
         } catch (err: any) {
@@ -62,9 +62,9 @@ async function acquireBotLock(botKey: string, runId: string): Promise<void> {
     try {
         const db = await connectDatabase()
         await db.collection('gateway_bot_locks').updateOne(
-            {_id: botKey as any},
-            {$set: {runId, updatedAt: new Date()}},
-            {upsert: true}
+            { _id: botKey as any },
+            { $set: { runId, updatedAt: new Date() } },
+            { upsert: true }
         )
     } catch {
     }
@@ -77,7 +77,7 @@ async function isBotLockOwner(botKey: string, runId: string): Promise<boolean> {
             return false
         }
         const db = await connectDatabase()
-        const doc: any = await db.collection('gateway_bot_locks').findOne({_id: botKey as any})
+        const doc: any = await db.collection('gateway_bot_locks').findOne({ _id: botKey as any })
         if (doc && doc.runId && doc.runId !== runId) {
             return false
         }
@@ -95,7 +95,7 @@ export function findPythonExecutable(): string | null {
 
     for (const cmd of candidates) {
         try {
-            const res = spawnSync(cmd, ['--version'], {timeout: 3000, encoding: 'utf8'})
+            const res = spawnSync(cmd, ['--version'], { timeout: 3000, encoding: 'utf8' })
             if (res.status === 0 && (res.stdout.includes('Python 3') || res.stderr.includes('Python 3'))) {
                 detectedPythonBin = cmd
                 return cmd
@@ -131,7 +131,7 @@ export async function loadModuleBundleFromDb(enterpriseId: string, moduleId: str
     const tenantDb = await getTenantDb(enterpriseId)
     const mod: any = await tenantDb.collection('modules').findOne({
         _id: new ObjectId(moduleId),
-        isActive: {$ne: false}
+        isActive: { $ne: false }
     })
     if (!mod) return null
 
@@ -839,9 +839,9 @@ async function getGatewayPyodide() {
     if (!pyodideInstancePromise) {
         pyodideInstancePromise = (async () => {
             // @ts-ignore
-            const {loadPyodide} = await import('pyodide')
+            const { loadPyodide } = await import('pyodide')
             const cacheDir = path.join(os.tmpdir(), 'pyodide_cache')
-            await fs.mkdir(cacheDir, {recursive: true})
+            await fs.mkdir(cacheDir, { recursive: true })
             const py = await loadPyodide({
                 packageCacheDir: cacheDir
             })
@@ -864,7 +864,7 @@ async function getGatewayPyodide() {
                     )
                     return JSON.stringify(res)
                 } catch (e: any) {
-                    return JSON.stringify({success: false, message: e?.message || String(e)})
+                    return JSON.stringify({ success: false, message: e?.message || String(e) })
                 }
             })
 
@@ -878,7 +878,7 @@ async function getGatewayPyodide() {
                     try {
                         const customHeaders = JSON.parse(headersJson)
                         Object.assign(reqHeaders, customHeaders)
-                    } catch {}
+                    } catch { }
                 }
                 const res = await fetch(String(url), {
                     method: 'POST',
@@ -957,7 +957,7 @@ async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride
     entryFile: string
 }> {
     const baseDir = path.join(os.tmpdir(), 'moloflow_gateway_py', `${bundle.enterpriseId}_${bundle.moduleId}`)
-    await fs.mkdir(baseDir, {recursive: true})
+    await fs.mkdir(baseDir, { recursive: true })
 
     const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
     await fs.writeFile(path.join(baseDir, mainFileName), bundle.code || '', 'utf8')
@@ -970,7 +970,7 @@ async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride
         const rel = normalizePyFileName(f.path || f.name, f.format || 'py')
         if (rel.includes('..')) continue
         const fullPath = path.join(baseDir, rel)
-        await fs.mkdir(path.dirname(fullPath), {recursive: true})
+        await fs.mkdir(path.dirname(fullPath), { recursive: true })
         await fs.writeFile(fullPath, f.code || '', 'utf8')
     }
 
@@ -978,7 +978,7 @@ async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride
     await fs.writeFile(path.join(baseDir, '_molo_runner.py'), PY_RUNNER_WRAPPER, 'utf8')
 
     const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
-    return {workDir: baseDir, entryFile}
+    return { workDir: baseDir, entryFile }
 }
 
 const installedNativeDependencies = new Set<string>()
@@ -1173,7 +1173,7 @@ export async function startGatewayPythonBot(
         if (pyBin) {
             try {
                 await installNativeDependencies(pyBin, bundle.dependencies, pushLog)
-                const {workDir, entryFile: nativeEntry} = await prepareNativeWorkspace(bundle, entryOverride)
+                const { workDir, entryFile: nativeEntry } = await prepareNativeWorkspace(bundle, entryOverride)
                 const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
                 const gatewayApiUrl = `http://127.0.0.1:${env.PORT}`
 
@@ -1232,14 +1232,14 @@ export async function startGatewayPythonBot(
         // =========================================================================
         try {
             const py = await getGatewayPyodide()
-            py.setStdout({batched: (s: string) => pushLog(s)})
-            py.setStderr({batched: (s: string) => pushLog(s)})
+            py.setStdout({ batched: (s: string) => pushLog(s) })
+            py.setStderr({ batched: (s: string) => pushLog(s) })
 
             await installPyodideDependencies(py, bundle.dependencies, pushLog)
 
             const allFiles = [
-                {path: mainFileName, code: bundle.code || ''},
-                ...(mainFileName !== 'main.py' ? [{path: 'main.py', code: bundle.code || ''}] : []),
+                { path: mainFileName, code: bundle.code || '' },
+                ...(mainFileName !== 'main.py' ? [{ path: 'main.py', code: bundle.code || '' }] : []),
                 ...(bundle.files || []).map(f => ({
                     path: normalizePyFileName(f.path || f.name, f.format || 'py'),
                     code: f.code || ''
@@ -1330,7 +1330,7 @@ export async function runPythonScriptOnce(
         const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
 
         const allFiles = [
-            {path: mainFileName, code: bundle.code || ''},
+            { path: mainFileName, code: bundle.code || '' },
             ...(bundle.files || []).map(f => ({
                 path: normalizePyFileName(f.path || f.name, f.format || 'py'),
                 code: f.code || ''
@@ -1345,9 +1345,9 @@ export async function runPythonScriptOnce(
             JSON.stringify(allFiles),
             (msg: string) => logs.push(msg)
         )
-        return {ok: true, result: {executed: true}, logs}
+        return { ok: true, result: { executed: true }, logs }
     } catch (e: any) {
-        return {ok: false, result: null, logs, error: e?.message || String(e)}
+        return { ok: false, result: null, logs, error: e?.message || String(e) }
     }
 }
 
@@ -1388,7 +1388,7 @@ export function startBotHotReloadWatcher() {
 export async function initGatewayPythonBots() {
     try {
         const endpointsCol = await getEndpoints()
-        const published = await endpointsCol.find({enabled: true}).toArray()
+        const published = await endpointsCol.find({ enabled: true }).toArray()
 
         for (const ep of published) {
             if (!ep.enterpriseId || !ep.moduleId) continue
