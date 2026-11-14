@@ -1,6 +1,7 @@
 // src/plugins/pythonManager.ts
 import {type ChildProcessWithoutNullStreams, spawn, spawnSync} from 'node:child_process'
 import fs from 'node:fs/promises'
+import nodeFs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import crypto from 'node:crypto'
@@ -8,6 +9,25 @@ import {ObjectId} from 'mongodb'
 import {env} from '../config/env.js'
 import {connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
 import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js'
+
+// Защита от EACCES на read-only серверных ФС (Vercel Serverless / AWS Lambda /var/task):
+// Pyodide при загрузке wheel пакетов пытается кэшировать их в node_modules/pyodide/.
+// На Vercel этот каталог доступен только для чтения, что вызывало EACCES и падение загрузки micropip.
+try {
+    const origPromisesWriteFile = nodeFs.promises.writeFile
+    // @ts-ignore
+    nodeFs.promises.writeFile = async function(file: any, data: any, options: any) {
+        try {
+            return await origPromisesWriteFile.call(this, file, data, options)
+        } catch (err: any) {
+            if (err?.code === 'EACCES' || err?.code === 'EROFS' || String(err?.message || '').includes('permission denied')) {
+                return
+            }
+            throw err
+        }
+    }
+} catch {
+}
 
 export interface ManagedPythonBot {
     key: string
@@ -1007,7 +1027,10 @@ async function getMicropip(py: any) {
         micropipPromise = (async () => {
             await py.loadPackage('micropip')
             return py.pyimport('micropip')
-        })()
+        })().catch(err => {
+            micropipPromise = null
+            throw err
+        })
     }
     return micropipPromise
 }
