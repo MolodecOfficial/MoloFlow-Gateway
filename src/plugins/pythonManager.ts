@@ -868,14 +868,21 @@ async function getGatewayPyodide() {
                 }
             })
 
-            py.globals.set('gateway_http_post', async (url: string, bodyStr: string) => {
+            py.globals.set('gateway_http_post', async (url: string, bodyStr: string, headersJson?: string) => {
+                const reqHeaders: Record<string, string> = {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MoloFlowGatewayBot/1.0'
+                }
+                if (headersJson) {
+                    try {
+                        const customHeaders = JSON.parse(headersJson)
+                        Object.assign(reqHeaders, customHeaders)
+                    } catch {}
+                }
                 const res = await fetch(String(url), {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Accept': 'application/json',
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MoloFlowGatewayBot/1.0'
-                    },
+                    headers: reqHeaders,
                     body: String(bodyStr || '{}')
                 })
                 return await res.text()
