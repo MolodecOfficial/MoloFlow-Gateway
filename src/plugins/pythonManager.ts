@@ -990,6 +990,29 @@ class TextInput:
         self.value = ""
 
 class AppCommands: pass
+
+class _UIModule:
+    View = View
+    Button = Button
+    ButtonStyle = ButtonStyle
+    Select = Select
+    SelectOption = SelectOption
+    Modal = Modal
+    TextInput = TextInput
+
+ui = _UIModule()
+
+class _AppCommandsModule:
+    CommandTree = CommandTree
+    AppCommands = AppCommands
+
+app_commands = _AppCommandsModule()
+
+class _AbcModule:
+    User = User
+    Messageable = Channel
+
+abc = _AbcModule()
 `
 
 const GATEWAY_PYODIDE_BOOTSTRAP = `
@@ -1035,6 +1058,7 @@ def _setup_gateway_base(molodb_code, aiogram_code, discord_code):
     os.makedirs(os.path.join(site_dir, "discord", "ext", "commands"), exist_ok=True)
     os.makedirs(os.path.join(site_dir, "discord", "ui"), exist_ok=True)
     os.makedirs(os.path.join(site_dir, "discord", "app_commands"), exist_ok=True)
+    os.makedirs(os.path.join(site_dir, "discord", "abc"), exist_ok=True)
 
     with open(os.path.join(site_dir, "moloflow_db.py"), "w", encoding="utf-8") as f:
         f.write(molodb_code)
@@ -1063,6 +1087,8 @@ def _setup_gateway_base(molodb_code, aiogram_code, discord_code):
         f.write("from discord import View, Button, ButtonStyle, Select, SelectOption, Modal, TextInput\\n")
     with open(os.path.join(site_dir, "discord", "app_commands", "__init__.py"), "w", encoding="utf-8") as f:
         f.write("from discord import AppCommands, CommandTree\\n")
+    with open(os.path.join(site_dir, "discord", "abc", "__init__.py"), "w", encoding="utf-8") as f:
+        f.write("from discord import User, Channel as Messageable\\n")
 
     if site_dir not in sys.path:
         sys.path.insert(0, site_dir)
@@ -1397,6 +1423,7 @@ async function installNativeDependencies(
     if (!entries.length) return
 
     const IGNORED = new Set([
+        'aiogram', 'discord', 'discord.py',
         'moloflow_db', 'sys', 'os', 'asyncio', 'json', 'logging',
         'typing', 're', 'datetime', 'time', 'math', 'collections',
         'inspect', 'traceback', 'dataclasses', 'pathlib'
