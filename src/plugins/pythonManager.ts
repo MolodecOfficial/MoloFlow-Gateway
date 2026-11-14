@@ -9,6 +9,7 @@ import { ObjectId } from 'mongodb'
 import { env } from '../config/env.js'
 import { connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb } from '../database/mongo.js'
 import { createInternalDbToken, executeGatewayMoloDbOp } from '../routes/molodb.js'
+import { startDiscordGatewayBot, stopDiscordGatewayBot } from './discordManager.js'
 
 // Защита от EACCES на read-only серверных ФС (Vercel Serverless / AWS Lambda /var/task):
 // Pyodide при загрузке wheel пакетов пытается кэшировать их в node_modules/pyodide/.
@@ -1218,6 +1219,11 @@ export async function startGatewayPythonBot(
                 }
 
                 spawnNative()
+                try {
+                    await startDiscordGatewayBot(bundle.enterpriseId, bundle.moduleId, bundle, pushLog)
+                } catch (dcErr: any) {
+                    pushLog(`[Discord] Ошибка сессии Discord: ${dcErr?.message || dcErr}`)
+                }
                 return botState
             } catch (err: any) {
                 botState.status = 'error'
@@ -1259,6 +1265,11 @@ export async function startGatewayPythonBot(
 
             botState.status = 'running'
             pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid})`)
+            try {
+                await startDiscordGatewayBot(bundle.enterpriseId, bundle.moduleId, bundle, pushLog)
+            } catch (dcErr: any) {
+                pushLog(`[Discord] Ошибка сессии Discord: ${dcErr?.message || dcErr}`)
+            }
             return botState
         } catch (err: any) {
             botState.status = 'error'
@@ -1276,6 +1287,9 @@ export async function startGatewayPythonBot(
 
 export async function stopGatewayPythonBot(enterpriseId: string, moduleId: string): Promise<boolean> {
     const key = botKey(enterpriseId, moduleId)
+    try {
+        await stopDiscordGatewayBot(enterpriseId, moduleId)
+    } catch {}
     const existing = activeBots.get(key)
     if (existing) {
         existing.manuallyStopped = true
