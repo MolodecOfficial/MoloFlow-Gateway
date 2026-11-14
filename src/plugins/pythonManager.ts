@@ -671,7 +671,16 @@ class Dispatcher:
 `
 
 const GATEWAY_PYODIDE_BOOTSTRAP = `
-import asyncio, importlib, inspect, json, logging, os, shutil, sys, traceback
+import asyncio, importlib, inspect, json, logging, os, shutil, socket, sys, traceback
+
+# Патч getaddrinfo: исключаем AI_ADDRCONFIG, который в WASM/Emscripten вызывает gaierror: Name does not resolve
+if hasattr(socket, "getaddrinfo"):
+    _orig_getaddrinfo = socket.getaddrinfo
+    def _patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+        if hasattr(socket, "AI_ADDRCONFIG"):
+            flags = flags & ~socket.AI_ADDRCONFIG
+        return _orig_getaddrinfo(host, port, family, type, proto, flags)
+    socket.getaddrinfo = _patched_getaddrinfo
 
 _BOT_TASKS = {}
 _BOT_LOGGERS = {}
@@ -831,7 +840,19 @@ async function getGatewayPyodide() {
         pyodideInstancePromise = (async () => {
             // @ts-ignore
             const {loadPyodide} = await import('pyodide')
-            const py = await loadPyodide()
+            const cacheDir = path.join(os.tmpdir(), 'pyodide_cache')
+            await fs.mkdir(cacheDir, {recursive: true})
+            const py = await loadPyodide({
+                packageCacheDir: cacheDir
+            })
+
+            const pyAny = py as any
+            if (pyAny._api && typeof pyAny._api.initializeNodeSockFS === 'function') {
+                try {
+                    await pyAny._api.initializeNodeSockFS()
+                } catch {
+                }
+            }
 
             py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
