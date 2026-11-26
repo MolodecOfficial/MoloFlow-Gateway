@@ -106,6 +106,15 @@ export async function authorizeEndpoint(
         if (!endpoint.moduleId && publishedEp.moduleId) {
             endpoint.moduleId = String(publishedEp.moduleId)
         }
+        if (publishedEp.moduleBundle) {
+            endpoint.moduleBundle = publishedEp.moduleBundle
+        }
+        if (!endpoint.format && publishedEp.format) {
+            endpoint.format = publishedEp.format
+        }
+        if (endpoint.isBot === undefined && publishedEp.isBot !== undefined) {
+            endpoint.isBot = publishedEp.isBot
+        }
     }
 
     if (!endpoint || !endpoint.keyHash) {

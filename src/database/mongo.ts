@@ -20,6 +20,8 @@ export interface GatewayModuleBundle {
     files: GatewayModuleFile[]
     dependencies: Record<string, string>
     vendorZipBase64?: string
+    pyodidePackages?: string[]
+    resolvedDependencies?: Record<string, string>
 }
 
 export interface GatewayEndpoint {

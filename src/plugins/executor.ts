@@ -6,6 +6,7 @@ import {
     getGatewayBotStatus,
     isBotPythonCode,
     loadModuleBundleFromDb,
+    mergeBundleWithVendor,
     runPythonScriptOnce,
     startGatewayPythonBot,
     stopGatewayPythonBot
@@ -289,7 +290,8 @@ export async function executeTenantEndpointModule(params: {
 
     // ── ВЫПОЛНЕНИЕ PYTHON-СКРИПТОВ И БОТОВ НА GATEWAY ──
     if (format === 'py') {
-        const bundle = moduleBundle || await loadModuleBundleFromDb(enterpriseId, moduleId)
+        const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
+        const bundle = mergeBundleWithVendor(fresh, moduleBundle)
         if (!bundle) return {executed: false}
 
         const action = String(context?.query?.action || context?.body?.action || '').toLowerCase()
