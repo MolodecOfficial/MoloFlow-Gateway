@@ -716,6 +716,14 @@ class TooManyRedirects(ClientError):
     pass
 
 
+class RequestInfo:
+    def __init__(self, url="", method="GET", headers=None, real_url=None):
+        self.url = url
+        self.method = method
+        self.headers = headers or {}
+        self.real_url = real_url or url
+
+
 class ClientResponseError(ClientError):
     def __init__(self, request_info=None, history=(), *, code=None, status=None, message="", headers=None):
         self.request_info = request_info
