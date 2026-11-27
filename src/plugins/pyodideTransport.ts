@@ -167,7 +167,7 @@ function shouldSkipMarker(markerRaw: string): boolean {
     if (!marker) {
         return false
     }
-    if (/\bextra\s*(==|in)\b/.test(marker)) {
+    if (/\bextra\s*(?:==|in\b)/.test(marker)) {
         return true
     }
     if (/(?:sys_platform|platform_system|os_name)\s*==\s*['"](?:win32|cygwin|windows|nt|darwin)['"]/.test(marker)) {
