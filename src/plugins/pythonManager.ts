@@ -61,6 +61,7 @@ export interface ManagedPythonBot {
     manuallyStopped?: boolean
 }
 
+const INSTANCE_ID = `${os.hostname()}_${process.pid}_${crypto.randomUUID().slice(0, 6)}`
 const activeBots = new Map<string, ManagedPythonBot>()
 const startingLocks = new Map<string, Promise<ManagedPythonBot>>()
 const bundleFingerprints = new Map<string, string>()
@@ -118,7 +119,7 @@ async function acquireBotLock(key: string, runId: string): Promise<void> {
         const db = await connectDatabase()
         await db.collection('gateway_bot_locks').updateOne(
             {_id: key as any},
-            {$set: {runId, updatedAt: new Date()}},
+            {$set: {runId, instanceId: INSTANCE_ID, updatedAt: new Date()}},
             {upsert: true}
         )
     } catch {
@@ -135,6 +136,8 @@ async function isBotLockOwner(key: string, runId: string): Promise<boolean> {
         const db = await connectDatabase()
         const doc: any = await db.collection('gateway_bot_locks').findOne({_id: key as any})
         if (doc?.runId && doc.runId !== runId) {
+            const sink = botLogSinks.get(key)
+            sink?.(`[Gateway] Lock перехвачен другим инстансом: ${doc.instanceId || 'unknown'} (текущий: ${INSTANCE_ID})`)
             return false
         }
         return true
@@ -660,7 +663,6 @@ def _extract_zip_file_safe(zip_path, target_dir):
             if not name or name.startswith("/") or ".." in name.split("/"):
                 continue
             top = name.split("/", 1)[0].lower()
-            # Никогда не позволяем архивам перезаписывать WASM-мосты или класть нативные бинарники другой ОС
             if top in ("aiohttp", "moloflow_db.py"):
                 continue
             if name.endswith((".so", ".pyd", ".dll", ".dylib")):
@@ -679,7 +681,6 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
     site_packages = os.path.join(bot_dir, "site-packages")
     os.makedirs(site_packages, exist_ok=True)
 
-    # Распаковываем временные архивы (.whl / vendor.zip), записанные JS через py.FS.writeFile, и сразу удаляем их
     for whl in json.loads(wheel_entries_json or "[]"):
         tmp_path = whl.get("tmpPath", "")
         label = whl.get("label", "package")
@@ -696,7 +697,6 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
                 except Exception:
                     pass
 
-    # Гарантируем отсутствие конфликтующих копий в site-packages
     for forbidden in ("aiohttp", "moloflow_db.py"):
         fp = os.path.join(site_packages, forbidden)
         if os.path.isdir(fp):
@@ -725,10 +725,6 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
 
     _emit_log(bot_key, f"Файлы модуля ({len(written_files)}): {', '.join(sorted(written_files))}")
 
-    # Правильный порядок sys.path:
-    # 1. bot_dir (+ подпапки проекта с .py файлами)
-    # 2. GATEWAY_SITE_DIR (moloflow_db и aiohttp WASM-мост — ВСЕГДА выше site-packages!)
-    # 3. site_packages (pure-Python зависимости из PyPI)
     ordered_paths = [bot_dir, *extra_sub_dirs, GATEWAY_SITE_DIR, site_packages]
     for p in ordered_paths:
         while p in sys.path:
@@ -739,7 +735,6 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
     _BOT_SYS_PATHS[bot_key] = [bot_dir, *extra_sub_dirs, site_packages]
     os.chdir(bot_dir)
 
-    # Сбрасываем кэш локальных модулей бота и возможный битый кэш aiohttp
     for mod_name, mod_obj in list(sys.modules.items()):
         mod_file = str(getattr(mod_obj, "__file__", "") or "")
         if (
@@ -789,42 +784,54 @@ async def _launch_bot_in_pyodide(
 
     async def _runner():
         retry_delay = 5
-        while _ACTIVE_RUN_IDS.get(bot_key) == run_id:
-            started_ts = time.monotonic()
-            try:
-                os.chdir(bot_dir)
-                namespace = {
-                    "__name__": "__molo_bot__",
-                    "__file__": target_path,
-                    "db": moloflow_db.db,
-                }
-                exec(compile(source, target_path, "exec"), namespace)
-                entry_fn = namespace.get("main") or namespace.get("handler") or namespace.get("run")
-                if not entry_fn:
-                    _emit_log(bot_key, "ERROR: Функция main()/handler()/run() не найдена в " + entry_file)
-                    return
+        exit_reason = "finished"
+        try:
+            while _ACTIVE_RUN_IDS.get(bot_key) == run_id:
+                started_ts = time.monotonic()
+                try:
+                    os.chdir(bot_dir)
+                    namespace = {
+                        "__name__": "__molo_bot__",
+                        "__file__": target_path,
+                        "db": moloflow_db.db,
+                    }
+                    exec(compile(source, target_path, "exec"), namespace)
+                    entry_fn = namespace.get("main") or namespace.get("handler") or namespace.get("run")
+                    if not entry_fn:
+                        _emit_log(bot_key, "ERROR: Функция main()/handler()/run() не найдена в " + entry_file)
+                        exit_reason = "no_entry"
+                        return
 
-                sig = inspect.signature(entry_fn)
-                result = entry_fn({}) if len(sig.parameters) > 0 else entry_fn()
-                if inspect.isawaitable(result):
-                    await result
-                break
-            except asyncio.CancelledError:
-                break
-            except (SyntaxError, IndentationError, ModuleNotFoundError, ImportError) as err:
-                if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                    sig = inspect.signature(entry_fn)
+                    result = entry_fn({}) if len(sig.parameters) > 0 else entry_fn()
+                    if inspect.isawaitable(result):
+                        await result
                     break
-                _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
-                # Не спамим CPU на фатальной ошибке кода/импорта — ждём дольше (hot-reload перезапустит сразу при правке)
-                await asyncio.sleep(30)
-            except Exception as err:
-                if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                except asyncio.CancelledError:
+                    exit_reason = "lock_lost"
                     break
-                if time.monotonic() - started_ts > 60:
-                    retry_delay = 5
-                _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, 30)
+                except (SyntaxError, IndentationError, ModuleNotFoundError, ImportError) as err:
+                    if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                        break
+                    _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
+                    await asyncio.sleep(30)
+                except Exception as err:
+                    if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                        break
+                    if time.monotonic() - started_ts > 60:
+                        retry_delay = 5
+                    _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, 30)
+        finally:
+            if _ACTIVE_RUN_IDS.get(bot_key) == run_id:
+                _ACTIVE_RUN_IDS.pop(bot_key, None)
+            exit_fn = getattr(sys.modules.get("__main__"), "gateway_bot_exited", None)
+            if exit_fn:
+                try:
+                    exit_fn(bot_key, run_id, exit_reason)
+                except Exception:
+                    pass
 
     task = asyncio.create_task(_runner())
     _BOT_TASKS[bot_key] = task
@@ -916,6 +923,16 @@ async function getGatewayPyodide() {
                 if (sink) sink(String(text))
             })
 
+            py.globals.set('gateway_bot_exited', (bKey: string, rId: string, reason: string) => {
+                const bot = activeBots.get(String(bKey))
+                if (bot && bot.runId === String(rId)) {
+                    bot.status = reason === 'lock_lost' ? 'stopped' : 'error'
+                    bot.lastError = reason
+                    bot.lastErrorAt = Date.now()
+                    closeBotWebSockets(String(bKey))
+                }
+            })
+
             py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
                     const res = await executeGatewayMoloDbOp(
@@ -994,7 +1011,7 @@ async function ensurePyodideNativePackages(
             for (const pkg of toLoad) loadedPyodidePkgs.add(pkg)
             return
         } catch {
-            // Если один из пакетов в батче не загрузился — грузим по одному, не валя остальные
+            // Если один из пакетов в батче не загрузился — грузим по одному
         }
 
         for (const pkg of toLoad) {
@@ -1392,7 +1409,7 @@ export async function startGatewayPythonBot(
             }
 
             botState.status = 'running'
-            pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid})`)
+            pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid}, инстанс: ${INSTANCE_ID})`)
             return botState
         } catch (err: any) {
             botState.status = 'error'
@@ -1698,7 +1715,6 @@ export async function ensureGatewayBotsAlive(): Promise<{ checked: number; reviv
     if (aliveCheckInFlight) {
         return aliveCheckInFlight
     }
-    // Троттлинг: не дёргаем MongoDB чаще раза в 60 секунд
     if (Date.now() - lastAliveCheckAt < 60_000) {
         return {checked: activeBots.size, revived: 0}
     }
@@ -1723,7 +1739,6 @@ export async function ensureGatewayBotsAlive(): Promise<{ checked: number; reviv
                     continue
                 }
 
-                // Cooldown 60s после ошибки старта, чтобы не крутить OOM/краш-цикл
                 if (existing?.status === 'error' && existing.lastErrorAt && Date.now() - existing.lastErrorAt < 60_000) {
                     continue
                 }

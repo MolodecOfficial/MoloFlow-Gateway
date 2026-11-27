@@ -1,3 +1,4 @@
+// src/plugins/pyodideTransport.ts
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -206,7 +207,6 @@ function shouldSkipMarker(markerRaw: string, pyVersion: number[] = [3, 12]): boo
         return true
     }
 
-    // Проверка всех условий python_version (поддерживает 3.12, 3.13, 3.14 и т.д.)
     const pyChecks = marker.matchAll(/python_version\s*(<=|>=|==|!=|<|>)\s*['"](\d+\.\d+)['"]/g)
     for (const m of pyChecks) {
         const op = m[1]
@@ -335,7 +335,6 @@ async function fetchWheelBytes(filename: string, url: string): Promise<Uint8Arra
         await fs.mkdir(WHEEL_CACHE_DIR, {recursive: true})
         await fs.writeFile(diskPath, bytes)
     } catch {
-        // Read-only FS fallback с ограничением размера кэша в RAM
         if (ramWheelFallback.size >= 20) {
             const oldest = ramWheelFallback.keys().next().value
             if (oldest) ramWheelFallback.delete(oldest)
@@ -397,7 +396,6 @@ export async function resolvePyodideDeps(
         }
         visited.add(current.name)
 
-        // Мостируемые пакеты (aiohttp): сам пакет не качаем, но резолвим его транзитивные (yarl, multidict и др.)
         if (WASM_BRIDGED_PACKAGES.has(current.name)) {
             const bridgedMeta = await fetchPypiMeta(current.name)
             if (bridgedMeta) {
@@ -414,8 +412,6 @@ export async function resolvePyodideDeps(
             continue
         }
 
-        // Если пакет есть в официальном lockfile Pyodide — используем нативный WASM-пакет Pyodide,
-        // НЕ дублируя его скачиванием из PyPI
         const isInLockfile = lockfile.size > 0
             ? lockfile.has(current.name)
             : PYODIDE_NATIVE_PACKAGES.has(current.name)
@@ -510,7 +506,6 @@ function pushWsEvent(entry: ManagedWs, event: any) {
         waiter(event)
     } else {
         entry.queue.push(event)
-        // Защита от переполнения очереди при зависшем потребителе
         if (entry.queue.length > 500) {
             entry.queue.shift()
         }
@@ -564,9 +559,13 @@ export function attachNodeNetworkBridges(py: any) {
                 }
             }
 
+            if (!Object.keys(headers).some(k => k.toLowerCase() === 'user-agent')) {
+                headers['User-Agent'] = 'MoloFlow-Gateway/2.1'
+            }
+
             let body: any = undefined
 
-            if (Array.isArray(req.multipartFields)) {
+            if (Array.isArray(req.multipartFields) && req.multipartFields.length > 0) {
                 for (const key of Object.keys(headers)) {
                     if (key.toLowerCase() === 'content-type') {
                         delete headers[key]
@@ -587,7 +586,7 @@ export function attachNodeNetworkBridges(py: any) {
                 body = formData
             } else if (req.bodyBase64) {
                 body = Buffer.from(String(req.bodyBase64), 'base64')
-            } else if (req.bodyText !== undefined && req.bodyText !== null) {
+            } else if (req.bodyText !== undefined && req.bodyText !== null && String(req.bodyText).length > 0) {
                 body = String(req.bodyText)
             }
 
@@ -624,7 +623,6 @@ export function attachNodeNetworkBridges(py: any) {
         }
     })
 
-    // Совместимость со старым хелпером (например, discord_bot.py -> gateway_http_post)
     py.globals.set('gateway_http_post', async (url: string, bodyText: string, headersJson?: string) => {
         try {
             const headers: Record<string, string> = headersJson
@@ -860,6 +858,8 @@ import asyncio
 import base64
 import inspect
 import json
+import logging as _aio_logging
+import re as _aio_re
 import sys
 from enum import IntEnum
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
@@ -1675,7 +1675,17 @@ class ClientSession:
             if "content-type" not in lower_keys:
                 merged_headers["Content-Type"] = "application/json"
         elif isinstance(data, FormData):
-            payload["multipartFields"] = await _serialize_form(data)
+            if not data._fields:
+                # Пустая форма (например Telegram getMe) — не отправляем пустой multipart/form-data
+                pass
+            elif not data.is_multipart:
+                payload["bodyText"] = urlencode(
+                    [(f["name"], str(f["value"])) for f in data._fields if f["value"] is not None]
+                )
+                if "content-type" not in lower_keys:
+                    merged_headers["Content-Type"] = "application/x-www-form-urlencoded"
+            else:
+                payload["multipartFields"] = await _serialize_form(data)
         elif isinstance(data, dict):
             payload["bodyText"] = urlencode(
                 [(str(k), str(v)) for k, v in data.items() if v is not None]
@@ -1711,10 +1721,21 @@ class ClientSession:
             raise ClientConnectorError(full_url, OSError(res_data.get("error") or "Network error"))
 
         body_bytes = base64.b64decode(res_data.get("bodyBase64") or "")
+        status_code = int(res_data.get("status", 200))
+        if status_code >= 400 or (len(body_bytes) == 0 and status_code != 204):
+            safe_url = _aio_re.sub(r"/bot[^/]+/", "/bot***/", str(res_data.get("url") or full_url))
+            _aio_logging.getLogger("aiohttp.bridge").warning(
+                "HTTP %s %s -> status=%s bytes=%s",
+                str(method).upper(),
+                safe_url,
+                status_code,
+                len(body_bytes),
+            )
+
         resp = ClientResponse(
             method=str(method).upper(),
             url=res_data.get("url") or full_url,
-            status=res_data.get("status", 200),
+            status=status_code,
             reason=res_data.get("statusText", ""),
             headers=res_data.get("headers") or {},
             body_bytes=body_bytes,
