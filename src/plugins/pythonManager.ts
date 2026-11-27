@@ -536,8 +536,24 @@ def _setup_gateway_base(molodb_code, aiohttp_code):
         os.path.join(aiohttp_dir, "__init__.py"): aiohttp_code,
         os.path.join(aiohttp_dir, "hdrs.py"): (
             "from aiohttp import USER_AGENT\n"
+            "METH_ANY = '*'\n"
+            "METH_CONNECT = 'CONNECT'\n"
+            "METH_HEAD = 'HEAD'\n"
+            "METH_GET = 'GET'\n"
+            "METH_DELETE = 'DELETE'\n"
+            "METH_OPTIONS = 'OPTIONS'\n"
+            "METH_PATCH = 'PATCH'\n"
+            "METH_POST = 'POST'\n"
+            "METH_PUT = 'PUT'\n"
+            "METH_TRACE = 'TRACE'\n"
             "AUTHORIZATION = 'Authorization'\n"
             "CONTENT_TYPE = 'Content-Type'\n"
+            "CONTENT_LENGTH = 'Content-Length'\n"
+            "ACCEPT = 'Accept'\n"
+            "ACCEPT_ENCODING = 'Accept-Encoding'\n"
+            "HOST = 'Host'\n"
+            "LOCATION = 'Location'\n"
+            "TRANSFER_ENCODING = 'Transfer-Encoding'\n"
         ),
         os.path.join(aiohttp_dir, "http.py"): (
             "from aiohttp import SERVER_SOFTWARE, WSMsgType, WSMessage, WSCloseCode\n"
@@ -555,7 +571,7 @@ def _setup_gateway_base(molodb_code, aiohttp_code):
         os.path.join(aiohttp_dir, "formdata.py"): "from aiohttp import FormData\n",
         os.path.join(aiohttp_dir, "helpers.py"): "from aiohttp import BasicAuth\n",
         os.path.join(aiohttp_dir, "client.py"): (
-            "from aiohttp import ClientSession, ClientResponse, ClientTimeout, ClientWebSocketResponse, request\n"
+            "from aiohttp import ClientSession, ClientResponse, ClientTimeout, ClientWebSocketResponse, request, RequestInfo, Fingerprint\n"
         ),
         os.path.join(aiohttp_dir, "connector.py"): "from aiohttp import BaseConnector, TCPConnector\n",
         os.path.join(aiohttp_dir, "abc.py"): (

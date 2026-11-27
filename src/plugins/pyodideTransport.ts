@@ -304,6 +304,20 @@ export async function resolvePyodideDeps(
         visited.add(current.name)
 
         if (WASM_BRIDGED_PACKAGES.has(current.name)) {
+            // Don't install the bridged package itself, but DO resolve its
+            // transitive dependencies (e.g. aiohttp → multidict, yarl, frozenlist)
+            // so that libraries like aiogram that import them directly still work.
+            const bridgedMeta = await fetchPypiMeta(current.name)
+            if (bridgedMeta) {
+                const bridgedDist: string[] = Array.isArray(bridgedMeta.info?.requires_dist)
+                    ? bridgedMeta.info.requires_dist : []
+                for (const reqRaw of bridgedDist) {
+                    const parsed = parseRequiresDist(reqRaw)
+                    if (parsed && !visited.has(parsed.name)) {
+                        queue.push(parsed)
+                    }
+                }
+            }
             continue
         }
 
@@ -717,11 +731,33 @@ class TooManyRedirects(ClientError):
 
 
 class RequestInfo:
+    __slots__ = ("url", "method", "headers", "real_url")
+    _fields = ("url", "method", "headers", "real_url")
+
     def __init__(self, url="", method="GET", headers=None, real_url=None):
         self.url = url
         self.method = method
-        self.headers = headers or {}
-        self.real_url = real_url or url
+        self.headers = headers if headers is not None else {}
+        self.real_url = real_url if real_url is not None else url
+
+    def _replace(self, **kwargs):
+        return RequestInfo(
+            url=kwargs.get("url", self.url),
+            method=kwargs.get("method", self.method),
+            headers=kwargs.get("headers", self.headers),
+            real_url=kwargs.get("real_url", self.real_url),
+        )
+
+    def __repr__(self):
+        return f"RequestInfo(url={self.url!r}, method={self.method!r})"
+
+
+class Fingerprint:
+    def __init__(self, fingerprint):
+        self._fingerprint = fingerprint
+
+
+StrOrURL = str
 
 
 class ClientResponseError(ClientError):
