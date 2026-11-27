@@ -303,17 +303,28 @@ export async function executeTenantEndpointModule(params: {
                 return {executed: true, status: 200, data: {status: 'stopped', module: bundle.name}}
             }
             if (action === 'restart') {
-                const st = await startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                const p = startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                p.catch(() => {
+                })
+                await Promise.race([p, new Promise(r => setTimeout(r, 3000))])
+                const st = getGatewayBotStatus(enterpriseId, moduleId)
                 return {
                     executed: true,
                     status: 200,
-                    data: {status: st.status, pid: st.pid, module: bundle.name, logs: st.logs.slice(-30)}
+                    data: {
+                        type: 'python_bot_daemon',
+                        ...st,
+                        module: bundle.name,
+                    }
                 }
             }
 
             let status = getGatewayBotStatus(enterpriseId, moduleId)
             if (!status || !status.running) {
-                await startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                const p = startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                p.catch(() => {
+                })
+                await Promise.race([p, new Promise(r => setTimeout(r, 3000))])
                 status = getGatewayBotStatus(enterpriseId, moduleId)
             }
 

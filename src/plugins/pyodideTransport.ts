@@ -1,5 +1,7 @@
-// src/plugins/pyodideTransport.ts
 import crypto from 'node:crypto'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 
 export const PYODIDE_NATIVE_PACKAGES = new Set([
     'pydantic',
@@ -25,6 +27,13 @@ export const PYODIDE_NATIVE_PACKAGES = new Set([
     'multidict',
     'frozenlist',
     'propcache',
+    'audioop-lts',
+    'typing-extensions',
+    'annotated-types',
+    'typing-inspection',
+    'idna',
+    'certifi',
+    'attrs',
 ])
 
 export const WASM_BRIDGED_PACKAGES = new Set(['aiohttp'])
@@ -66,11 +75,28 @@ export function computeDepsHash(deps: Record<string, string> | undefined | null)
         .join('|')
 }
 
+export function getPyodideLockfilePackages(py: any): Set<string> {
+    const out = new Set<string>()
+    const raw =
+        py?._api?.lockfile_packages ||
+        py?._api?.repodata_packages ||
+        py?.lockfile?.packages ||
+        null
+
+    if (raw && typeof raw === 'object') {
+        for (const key of Object.keys(raw)) {
+            out.add(normalizePkgName(key))
+        }
+    }
+    return out
+}
+
 // ---------------------------------------------------------------------------
-// Резолвер pure-Python пакетов с PyPI (фоллбэк, если vendorZipBase64 не передан)
+// Резолвер pure-Python пакетов с PyPI с дисковым кэшем (без раздувания RAM)
 // ---------------------------------------------------------------------------
 const metaCache = new Map<string, { at: number; data: any }>()
-const wheelB64Cache = new Map<string, string>()
+const WHEEL_CACHE_DIR = path.join(os.tmpdir(), 'moloflow_pypi_wheels')
+const ramWheelFallback = new Map<string, Uint8Array>()
 
 function parseVersion(ver: string): number[] | null {
     const clean = ver.trim().replace(/^v/i, '')
@@ -162,25 +188,39 @@ function satisfiesSpec(verStr: string, spec: string): boolean {
         .every(clause => satisfiesClause(ver, clause))
 }
 
-function shouldSkipMarker(markerRaw: string): boolean {
-    const marker = markerRaw.toLowerCase()
+function shouldSkipMarker(markerRaw: string, pyVersion: number[] = [3, 12]): boolean {
+    const marker = markerRaw.toLowerCase().trim()
     if (!marker) {
         return false
     }
     if (/\bextra\s*(?:==|in\b)/.test(marker)) {
         return true
     }
-    if (/(?:sys_platform|platform_system|os_name)\s*==\s*['"](?:win32|cygwin|windows|nt|darwin)['"]/.test(marker)) {
+    if (/(?:sys_platform|platform_system|os_name)\s*==\s*['"](?:win32|cygwin|windows|nt|darwin|freebsd|sunos)['"]/.test(marker)) {
         return true
     }
     if (/implementation_name\s*==\s*['"]pypy['"]/.test(marker)) {
         return true
     }
+    if (/platform_python_implementation\s*==\s*['"]pypy['"]/.test(marker)) {
+        return true
+    }
 
-    const pyLt = marker.match(/python_version\s*<\s*['"](\d+\.\d+)['"]/)
-    if (pyLt) {
-        const req = parseVersion(pyLt[1])
-        if (req && compareVersions([3, 12], req) >= 0) {
+    // Проверка всех условий python_version (поддерживает 3.12, 3.13, 3.14 и т.д.)
+    const pyChecks = marker.matchAll(/python_version\s*(<=|>=|==|!=|<|>)\s*['"](\d+\.\d+)['"]/g)
+    for (const m of pyChecks) {
+        const op = m[1]
+        const req = parseVersion(m[2])
+        if (!req) continue
+        const cmp = compareVersions(pyVersion, req)
+        const ok =
+            op === '<' ? cmp < 0 :
+                op === '<=' ? cmp <= 0 :
+                    op === '>' ? cmp > 0 :
+                        op === '>=' ? cmp >= 0 :
+                            op === '==' ? cmp === 0 :
+                                op === '!=' ? cmp !== 0 : true
+        if (!ok) {
             return true
         }
     }
@@ -188,9 +228,9 @@ function shouldSkipMarker(markerRaw: string): boolean {
     return false
 }
 
-function parseRequiresDist(raw: string): { name: string; spec: string } | null {
+function parseRequiresDist(raw: string, pyVersion: number[]): { name: string; spec: string } | null {
     const [depPart, markerPart] = String(raw || '').split(';')
-    if (markerPart && shouldSkipMarker(markerPart)) {
+    if (markerPart && shouldSkipMarker(markerPart, pyVersion)) {
         return null
     }
 
@@ -228,7 +268,7 @@ async function fetchPypiMeta(pkgName: string, exactVersion?: string): Promise<an
 
     try {
         const res = await fetch(url, {
-            headers: {'User-Agent': 'MoloFlow-Gateway/2.0'},
+            headers: {'User-Agent': 'MoloFlow-Gateway/2.1'},
             signal: AbortSignal.timeout(12000),
         })
         if (!res.ok) {
@@ -236,6 +276,10 @@ async function fetchPypiMeta(pkgName: string, exactVersion?: string): Promise<an
         }
 
         const data = await res.json()
+        if (metaCache.size > 200) {
+            const firstKey = metaCache.keys().next().value
+            if (firstKey) metaCache.delete(firstKey)
+        }
         metaCache.set(cacheKey, {at: Date.now(), data})
         return data
     } catch {
@@ -259,24 +303,74 @@ function pickPureWheel(files: any[]): any | null {
     )
 }
 
+async function fetchWheelBytes(filename: string, url: string): Promise<Uint8Array | null> {
+    const safeFile = filename.replace(/[^a-zA-Z0-9._-]/g, '_')
+    const diskPath = path.join(WHEEL_CACHE_DIR, safeFile)
+
+    try {
+        const cached = await fs.readFile(diskPath)
+        if (cached.byteLength > 0) {
+            return new Uint8Array(cached.buffer, cached.byteOffset, cached.byteLength)
+        }
+    } catch {
+        // cache miss
+    }
+
+    const memHit = ramWheelFallback.get(safeFile)
+    if (memHit) {
+        return memHit
+    }
+
+    const res = await fetch(url, {
+        headers: {'User-Agent': 'MoloFlow-Gateway/2.1'},
+        signal: AbortSignal.timeout(30000),
+    })
+    if (!res.ok) {
+        return null
+    }
+
+    const bytes = new Uint8Array(await res.arrayBuffer())
+
+    try {
+        await fs.mkdir(WHEEL_CACHE_DIR, {recursive: true})
+        await fs.writeFile(diskPath, bytes)
+    } catch {
+        // Read-only FS fallback с ограничением размера кэша в RAM
+        if (ramWheelFallback.size >= 20) {
+            const oldest = ramWheelFallback.keys().next().value
+            if (oldest) ramWheelFallback.delete(oldest)
+        }
+        ramWheelFallback.set(safeFile, bytes)
+    }
+
+    return bytes
+}
+
+export interface ResolvedWheel {
+    name: string
+    version: string
+    filename: string
+    bytes: Uint8Array
+}
+
 export async function resolvePyodideDeps(
     deps: Record<string, string> | undefined | null,
-    hasVendorZip: boolean,
     preResolvedPyodidePkgs: string[] | undefined,
-    pushLog: (msg: string) => void
+    pushLog: (msg: string) => void,
+    options?: {
+        pyVersion?: number[]
+        lockfilePackages?: Set<string>
+    }
 ): Promise<{
     pyodidePackages: string[]
-    extraWheels: Array<{ name: string; version: string; base64: string }>
+    extraWheels: ResolvedWheel[]
 }> {
-    const pyodidePkgs = new Set<string>(preResolvedPyodidePkgs || [])
-    const extraWheels: Array<{ name: string; version: string; base64: string }> = []
-
-    if (hasVendorZip && preResolvedPyodidePkgs) {
-        return {
-            pyodidePackages: Array.from(pyodidePkgs),
-            extraWheels,
-        }
-    }
+    const pyVersion = options?.pyVersion || [3, 12]
+    const lockfile = options?.lockfilePackages || new Set<string>()
+    const pyodidePkgs = new Set<string>(
+        (preResolvedPyodidePkgs || []).map(normalizePkgName).filter(Boolean)
+    )
+    const extraWheels: ResolvedWheel[] = []
 
     const queue = Object.entries(deps || {})
         .map(([key, val]) => ({
@@ -292,7 +386,7 @@ export async function resolvePyodideDeps(
         }
     }
 
-    pushLog(`[Gateway] Подгрузка зависимостей из PyPI: ${queue.map(item => item.name).join(', ')}...`)
+    pushLog(`[Gateway] Подготовка зависимостей: ${queue.map(item => item.name).join(', ')}...`)
 
     const visited = new Set<string>()
 
@@ -303,16 +397,15 @@ export async function resolvePyodideDeps(
         }
         visited.add(current.name)
 
+        // Мостируемые пакеты (aiohttp): сам пакет не качаем, но резолвим его транзитивные (yarl, multidict и др.)
         if (WASM_BRIDGED_PACKAGES.has(current.name)) {
-            // Don't install the bridged package itself, but DO resolve its
-            // transitive dependencies (e.g. aiohttp → multidict, yarl, frozenlist)
-            // so that libraries like aiogram that import them directly still work.
             const bridgedMeta = await fetchPypiMeta(current.name)
             if (bridgedMeta) {
                 const bridgedDist: string[] = Array.isArray(bridgedMeta.info?.requires_dist)
-                    ? bridgedMeta.info.requires_dist : []
+                    ? bridgedMeta.info.requires_dist
+                    : []
                 for (const reqRaw of bridgedDist) {
-                    const parsed = parseRequiresDist(reqRaw)
+                    const parsed = parseRequiresDist(reqRaw, pyVersion)
                     if (parsed && !visited.has(parsed.name)) {
                         queue.push(parsed)
                     }
@@ -321,7 +414,13 @@ export async function resolvePyodideDeps(
             continue
         }
 
-        if (PYODIDE_NATIVE_PACKAGES.has(current.name)) {
+        // Если пакет есть в официальном lockfile Pyodide — используем нативный WASM-пакет Pyodide,
+        // НЕ дублируя его скачиванием из PyPI
+        const isInLockfile = lockfile.size > 0
+            ? lockfile.has(current.name)
+            : PYODIDE_NATIVE_PACKAGES.has(current.name)
+
+        if (isInLockfile) {
             pyodidePkgs.add(current.name)
             continue
         }
@@ -356,45 +455,33 @@ export async function resolvePyodideDeps(
 
         const wheel = pickPureWheel(targetFiles)
         if (!wheel) {
-            pyodidePkgs.add(current.name)
+            if (lockfile.has(current.name) || PYODIDE_NATIVE_PACKAGES.has(current.name)) {
+                pyodidePkgs.add(current.name)
+            } else {
+                pushLog(`[Gateway] Пропуск нативного пакета «${current.name}» (нет pure-Python wheel и нет в Pyodide WASM)`)
+            }
             continue
         }
 
         for (const reqRaw of requiresDist) {
-            const parsed = parseRequiresDist(reqRaw)
+            const parsed = parseRequiresDist(reqRaw, pyVersion)
             if (parsed && !visited.has(parsed.name)) {
                 queue.push(parsed)
             }
         }
 
-        if (hasVendorZip) {
-            continue
-        }
-
-        const cacheKey = `${wheel.filename}@${targetVersion}`
-        let base64 = wheelB64Cache.get(cacheKey)
-
-        if (!base64) {
-            try {
-                const res = await fetch(wheel.url, {
-                    headers: {'User-Agent': 'MoloFlow-Gateway/2.0'},
-                    signal: AbortSignal.timeout(30000),
+        try {
+            const bytes = await fetchWheelBytes(wheel.filename, wheel.url)
+            if (bytes) {
+                extraWheels.push({
+                    name: current.name,
+                    version: targetVersion,
+                    filename: wheel.filename,
+                    bytes,
                 })
-                if (res.ok) {
-                    base64 = Buffer.from(await res.arrayBuffer()).toString('base64')
-                    wheelB64Cache.set(cacheKey, base64)
-                }
-            } catch (err: any) {
-                pushLog(`[Gateway] Не удалось скачать ${wheel.filename}: ${err?.message || err}`)
             }
-        }
-
-        if (base64) {
-            extraWheels.push({
-                name: current.name,
-                version: targetVersion,
-                base64,
-            })
+        } catch (err: any) {
+            pushLog(`[Gateway] Не удалось скачать ${wheel.filename}: ${err?.message || err}`)
         }
     }
 
@@ -409,6 +496,7 @@ export async function resolvePyodideDeps(
 // ---------------------------------------------------------------------------
 interface ManagedWs {
     socket: any
+    botKey: string
     queue: any[]
     waiters: Array<(val: any) => void>
     closed: boolean
@@ -422,64 +510,89 @@ function pushWsEvent(entry: ManagedWs, event: any) {
         waiter(event)
     } else {
         entry.queue.push(event)
+        // Защита от переполнения очереди при зависшем потребителе
+        if (entry.queue.length > 500) {
+            entry.queue.shift()
+        }
     }
 }
 
-async function resolveWebSocketCtor(): Promise<any> {
-    if (typeof (globalThis as any).WebSocket === 'function') {
-        return (globalThis as any).WebSocket
+export function closeBotWebSockets(botKey?: string) {
+    for (const [wsId, entry] of activeWsMap.entries()) {
+        if (botKey && entry.botKey && entry.botKey !== botKey) continue
+        entry.closed = true
+        activeWsMap.delete(wsId)
+        while (entry.waiters.length > 0) {
+            const waiter = entry.waiters.shift()
+            waiter?.({type: 'close', closeCode: 1000, reason: 'Bot stopped'})
+        }
+        try {
+            entry.socket?.close?.(1000)
+        } catch {
+            // ignore
+        }
     }
+}
+
+async function resolveWebSocketCtor(): Promise<{ ctor: any; isNodeWs: boolean } | null> {
     try {
         const wsMod: any = await import('ws')
-        return wsMod.WebSocket || wsMod.default
+        const ctor = wsMod.WebSocket || wsMod.default
+        if (typeof ctor === 'function') {
+            return {ctor, isNodeWs: true}
+        }
     } catch {
-        return null
+        // fallback
     }
+    if (typeof (globalThis as any).WebSocket === 'function') {
+        return {ctor: (globalThis as any).WebSocket, isNodeWs: false}
+    }
+    return null
 }
 
 export function attachNodeNetworkBridges(py: any) {
     py.globals.set('gateway_http_request', async (reqJson: string) => {
-        const req = JSON.parse(String(reqJson || '{}'))
-        const method = String(req.method || 'GET').toUpperCase()
-        const url = String(req.url || '')
-
-        const headers: Record<string, string> = {}
-        for (const [key, val] of Object.entries(req.headers || {})) {
-            if (val !== undefined && val !== null) {
-                headers[key] = String(val)
-            }
-        }
-
-        let body: any = undefined
-
-        if (Array.isArray(req.multipartFields)) {
-            for (const key of Object.keys(headers)) {
-                if (key.toLowerCase() === 'content-type') {
-                    delete headers[key]
-                }
-            }
-            const formData = new FormData()
-            for (const field of req.multipartFields) {
-                if (field.isFile) {
-                    const buf = Buffer.from(String(field.base64 || ''), 'base64')
-                    const blob = new Blob([buf], {
-                        type: field.contentType || 'application/octet-stream',
-                    })
-                    formData.append(String(field.name), blob, String(field.filename || field.name))
-                } else {
-                    formData.append(String(field.name), String(field.value ?? ''))
-                }
-            }
-            body = formData
-        } else if (req.bodyBase64) {
-            body = Buffer.from(String(req.bodyBase64), 'base64')
-        } else if (req.bodyText !== undefined && req.bodyText !== null) {
-            body = String(req.bodyText)
-        }
-
-        const timeoutMs = Math.max(5000, Math.min(Number(req.timeoutMs) || 60000, 120000))
-
         try {
+            const req = JSON.parse(String(reqJson || '{}'))
+            const method = String(req.method || 'GET').toUpperCase()
+            const url = String(req.url || '')
+
+            const headers: Record<string, string> = {}
+            for (const [key, val] of Object.entries(req.headers || {})) {
+                if (val !== undefined && val !== null) {
+                    headers[key] = String(val)
+                }
+            }
+
+            let body: any = undefined
+
+            if (Array.isArray(req.multipartFields)) {
+                for (const key of Object.keys(headers)) {
+                    if (key.toLowerCase() === 'content-type') {
+                        delete headers[key]
+                    }
+                }
+                const formData = new FormData()
+                for (const field of req.multipartFields) {
+                    if (field.isFile) {
+                        const buf = Buffer.from(String(field.base64 || ''), 'base64')
+                        const blob = new Blob([buf], {
+                            type: field.contentType || 'application/octet-stream',
+                        })
+                        formData.append(String(field.name), blob, String(field.filename || field.name))
+                    } else {
+                        formData.append(String(field.name), String(field.value ?? ''))
+                    }
+                }
+                body = formData
+            } else if (req.bodyBase64) {
+                body = Buffer.from(String(req.bodyBase64), 'base64')
+            } else if (req.bodyText !== undefined && req.bodyText !== null) {
+                body = String(req.bodyText)
+            }
+
+            const timeoutMs = Math.max(5000, Math.min(Number(req.timeoutMs) || 60000, 120000))
+
             const res = await fetch(url, {
                 method,
                 headers,
@@ -511,90 +624,162 @@ export function attachNodeNetworkBridges(py: any) {
         }
     })
 
+    // Совместимость со старым хелпером (например, discord_bot.py -> gateway_http_post)
+    py.globals.set('gateway_http_post', async (url: string, bodyText: string, headersJson?: string) => {
+        try {
+            const headers: Record<string, string> = headersJson
+                ? JSON.parse(String(headersJson))
+                : {'Content-Type': 'application/json'}
+
+            const res = await fetch(String(url), {
+                method: 'POST',
+                headers,
+                body: String(bodyText ?? ''),
+                signal: AbortSignal.timeout(30000),
+            })
+            return await res.text()
+        } catch (err: any) {
+            return JSON.stringify({ok: false, error: err?.message || String(err)})
+        }
+    })
+
     py.globals.set('gateway_ws_connect', async (cfgJson: string) => {
         const cfg = JSON.parse(String(cfgJson || '{}'))
-        const WsCtor = await resolveWebSocketCtor()
-        if (!WsCtor) {
+        const resolved = await resolveWebSocketCtor()
+        if (!resolved) {
             return JSON.stringify({ok: false, error: 'WebSocket недоступен'})
         }
 
         const wsId = crypto.randomUUID()
+        const {ctor, isNodeWs} = resolved
 
         return await new Promise<string>((resolve) => {
+            let settled = false
+            const finish = (payload: any) => {
+                if (!settled) {
+                    settled = true
+                    clearTimeout(connectTimer)
+                    resolve(JSON.stringify(payload))
+                }
+            }
+
+            const connectTimer = setTimeout(() => {
+                const existing = activeWsMap.get(wsId)
+                if (existing) {
+                    existing.closed = true
+                    activeWsMap.delete(wsId)
+                    try {
+                        existing.socket?.terminate?.()
+                        existing.socket?.close?.()
+                    } catch {
+                        // ignore
+                    }
+                }
+                finish({ok: false, error: 'WebSocket connect timeout'})
+            }, 25000)
+
             try {
-                const socket = cfg.protocols?.length
-                    ? new WsCtor(String(cfg.url), cfg.protocols)
-                    : new WsCtor(String(cfg.url))
+                let socket: any
+                if (isNodeWs) {
+                    const wsOpts: Record<string, any> = {handshakeTimeout: 20000}
+                    if (cfg.headers && Object.keys(cfg.headers).length > 0) {
+                        wsOpts.headers = cfg.headers
+                    }
+                    socket = cfg.protocols?.length
+                        ? new ctor(String(cfg.url), cfg.protocols, wsOpts)
+                        : new ctor(String(cfg.url), wsOpts)
+                } else {
+                    socket = cfg.protocols?.length
+                        ? new ctor(String(cfg.url), cfg.protocols)
+                        : new ctor(String(cfg.url))
+                }
 
                 const entry: ManagedWs = {
                     socket,
+                    botKey: String(cfg.botKey || ''),
                     queue: [],
                     waiters: [],
                     closed: false,
                 }
                 activeWsMap.set(wsId, entry)
-                let settled = false
 
                 const onOpen = () => {
-                    if (!settled) {
-                        settled = true
-                        resolve(JSON.stringify({ok: true, wsId}))
-                    }
+                    finish({ok: true, wsId})
                 }
 
-                const onMessage = async (event: any) => {
-                    const data = event?.data !== undefined ? event.data : event
-                    if (typeof data === 'string') {
-                        pushWsEvent(entry, {type: 'text', data})
-                    } else if (Buffer.isBuffer(data)) {
-                        pushWsEvent(entry, {type: 'binary', data: data.toString('base64')})
-                    } else if (data instanceof ArrayBuffer) {
-                        pushWsEvent(entry, {type: 'binary', data: Buffer.from(data).toString('base64')})
-                    } else if (data && typeof data.arrayBuffer === 'function') {
-                        const ab = await data.arrayBuffer()
-                        pushWsEvent(entry, {type: 'binary', data: Buffer.from(ab).toString('base64')})
-                    } else {
-                        pushWsEvent(entry, {type: 'text', data: String(data)})
+                const onMessage = async (event: any, isBinaryFlag?: boolean) => {
+                    try {
+                        const data = event?.data !== undefined ? event.data : event
+                        if (typeof data === 'string') {
+                            pushWsEvent(entry, {type: 'text', data})
+                        } else if (Buffer.isBuffer(data)) {
+                            if (isBinaryFlag === false) {
+                                pushWsEvent(entry, {type: 'text', data: data.toString('utf8')})
+                            } else {
+                                pushWsEvent(entry, {type: 'binary', data: data.toString('base64')})
+                            }
+                        } else if (data instanceof ArrayBuffer) {
+                            pushWsEvent(entry, {type: 'binary', data: Buffer.from(data).toString('base64')})
+                        } else if (ArrayBuffer.isView(data)) {
+                            pushWsEvent(entry, {
+                                type: 'binary',
+                                data: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'),
+                            })
+                        } else if (data && typeof data.arrayBuffer === 'function') {
+                            const ab = await data.arrayBuffer()
+                            pushWsEvent(entry, {type: 'binary', data: Buffer.from(ab).toString('base64')})
+                        } else {
+                            pushWsEvent(entry, {type: 'text', data: String(data)})
+                        }
+                    } catch (err: any) {
+                        pushWsEvent(entry, {type: 'error', error: err?.message || 'WS message decode error'})
                     }
                 }
 
                 const onClose = (event: any) => {
                     entry.closed = true
                     activeWsMap.delete(wsId)
-                    pushWsEvent(entry, {
-                        type: 'close',
-                        closeCode: event?.code || 1000,
-                        reason: event?.reason || '',
-                    })
+                    const closeCode = event?.code || 1000
+                    const reason = event?.reason || ''
+                    if (!settled) {
+                        finish({ok: false, error: `WebSocket closed before open (${closeCode}) ${reason}`.trim()})
+                    } else {
+                        pushWsEvent(entry, {type: 'close', closeCode, reason})
+                    }
                 }
 
                 const onError = (err: any) => {
                     const msg = err?.message || 'WebSocket error'
                     if (!settled) {
-                        settled = true
+                        entry.closed = true
                         activeWsMap.delete(wsId)
-                        resolve(JSON.stringify({ok: false, error: msg}))
+                        finish({ok: false, error: msg})
                     } else {
                         entry.closed = true
+                        activeWsMap.delete(wsId)
                         pushWsEvent(entry, {type: 'error', error: msg})
                     }
                 }
 
-                if (typeof socket.addEventListener === 'function') {
-                    socket.addEventListener('open', onOpen)
-                    socket.addEventListener('message', onMessage)
-                    socket.addEventListener('close', onClose)
-                    socket.addEventListener('error', onError)
-                } else if (typeof socket.on === 'function') {
+                if (typeof socket.on === 'function') {
                     socket.on('open', onOpen)
-                    socket.on('message', onMessage)
+                    socket.on('message', (data: any, isBinary: boolean) => {
+                        void onMessage(data, isBinary)
+                    })
                     socket.on('close', (code: number, reason: Buffer) => {
-                        onClose({code, reason: reason?.toString()})
+                        onClose({code, reason: reason?.toString?.() || ''})
                     })
                     socket.on('error', onError)
+                } else if (typeof socket.addEventListener === 'function') {
+                    socket.addEventListener('open', onOpen)
+                    socket.addEventListener('message', (ev: any) => {
+                        void onMessage(ev)
+                    })
+                    socket.addEventListener('close', onClose)
+                    socket.addEventListener('error', onError)
                 }
             } catch (err: any) {
-                resolve(JSON.stringify({ok: false, error: err?.message || String(err)}))
+                finish({ok: false, error: err?.message || String(err)})
             }
         })
     })
@@ -604,23 +789,46 @@ export function attachNodeNetworkBridges(py: any) {
         if (!entry || entry.closed) {
             return
         }
-        if (kind === 'binary') {
-            entry.socket.send(Buffer.from(String(payload), 'base64'))
-        } else {
-            entry.socket.send(String(payload))
+        try {
+            if (kind === 'binary') {
+                entry.socket.send(Buffer.from(String(payload), 'base64'))
+            } else {
+                entry.socket.send(String(payload))
+            }
+        } catch (err: any) {
+            entry.closed = true
+            activeWsMap.delete(String(wsId))
+            pushWsEvent(entry, {type: 'error', error: err?.message || 'WS send failed'})
         }
     })
 
-    py.globals.set('gateway_ws_recv', async (wsId: string) => {
+    py.globals.set('gateway_ws_recv', async (wsId: string, timeoutMs?: number) => {
         const entry = activeWsMap.get(String(wsId))
         if (!entry) {
-            return JSON.stringify({type: 'close', closeCode: 1000})
+            return JSON.stringify({type: 'close', closeCode: 1000, reason: ''})
         }
         if (entry.queue.length > 0) {
             return JSON.stringify(entry.queue.shift())
         }
+        if (entry.closed) {
+            return JSON.stringify({type: 'close', closeCode: 1000, reason: ''})
+        }
+
+        const ms = Number(timeoutMs) || 0
         const event = await new Promise<any>((resolve) => {
-            entry.waiters.push(resolve)
+            let timer: ReturnType<typeof setTimeout> | null = null
+            const wrapped = (ev: any) => {
+                if (timer) clearTimeout(timer)
+                resolve(ev)
+            }
+            entry.waiters.push(wrapped)
+            if (ms > 0) {
+                timer = setTimeout(() => {
+                    const idx = entry.waiters.indexOf(wrapped)
+                    if (idx !== -1) entry.waiters.splice(idx, 1)
+                    resolve({type: 'timeout'})
+                }, ms)
+            }
         })
         return JSON.stringify(event)
     })
@@ -631,7 +839,11 @@ export function attachNodeNetworkBridges(py: any) {
             return
         }
         entry.closed = true
-        activeWsMap.delete(wsId)
+        activeWsMap.delete(String(wsId))
+        while (entry.waiters.length > 0) {
+            const waiter = entry.waiters.shift()
+            waiter?.({type: 'close', closeCode: code || 1000, reason: ''})
+        }
         try {
             entry.socket.close(code || 1000)
         } catch {
@@ -641,7 +853,7 @@ export function attachNodeNetworkBridges(py: any) {
 }
 
 // ---------------------------------------------------------------------------
-// Низкоуровневый aiohttp-транспорт для Pyodide (НЕ подменяет aiogram / discord)
+// Полноценный низкоуровневый aiohttp-транспорт для Pyodide (aiogram 3 + discord.py 2)
 // ---------------------------------------------------------------------------
 export const AIOHTTP_WASM_TRANSPORT_PY = String.raw`# aiohttp WASM transport bridge
 import asyncio
@@ -652,9 +864,19 @@ import sys
 from enum import IntEnum
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-__version__ = "3.10.11"
+__version__ = "3.11.11"
 USER_AGENT = "User-Agent"
-SERVER_SOFTWARE = f"Python/3.12 aiohttp/{__version__}"
+SERVER_SOFTWARE = f"Python/{sys.version_info.major}.{sys.version_info.minor} aiohttp/{__version__}"
+
+
+class HttpVersion:
+    def __init__(self, major=1, minor=1):
+        self.major = major
+        self.minor = minor
+
+
+HttpVersion10 = HttpVersion(1, 0)
+HttpVersion11 = HttpVersion(1, 1)
 
 
 class WSMsgType(IntEnum):
@@ -699,7 +921,11 @@ class ClientError(Exception):
     pass
 
 
-class ClientOSError(ClientError, OSError):
+class ClientConnectionError(ClientError):
+    pass
+
+
+class ClientOSError(ClientConnectionError, OSError):
     pass
 
 
@@ -710,15 +936,45 @@ class ClientConnectorError(ClientOSError):
         super().__init__(str(os_error or connection_key or "Connection error"))
 
 
+class ClientConnectorCertificateError(ClientConnectorError):
+    pass
+
+
+class ClientConnectorSSLError(ClientConnectorError):
+    pass
+
+
+class ClientProxyConnectionError(ClientConnectorError):
+    pass
+
+
 class ClientPayloadError(ClientError):
     pass
 
 
-class ServerDisconnectedError(ClientError):
+class ServerConnectionError(ClientConnectionError):
     pass
 
 
-class ServerTimeoutError(ClientError, asyncio.TimeoutError):
+class ServerDisconnectedError(ServerConnectionError):
+    def __init__(self, message="Server disconnected"):
+        self.message = message
+        super().__init__(str(message))
+
+
+class ServerTimeoutError(ServerConnectionError, asyncio.TimeoutError):
+    pass
+
+
+class ConnectionTimeoutError(ServerTimeoutError):
+    pass
+
+
+class SocketTimeoutError(ServerTimeoutError):
+    pass
+
+
+class ServerFingerprintMismatch(ServerConnectionError):
     pass
 
 
@@ -726,7 +982,19 @@ class InvalidURL(ClientError, ValueError):
     pass
 
 
-class TooManyRedirects(ClientError):
+class InvalidUrlClientError(InvalidURL):
+    pass
+
+
+class NonHttpUrlClientError(ClientError):
+    pass
+
+
+class RedirectClientError(ClientError):
+    pass
+
+
+class TooManyRedirects(RedirectClientError):
     pass
 
 
@@ -757,18 +1025,29 @@ class Fingerprint:
         self._fingerprint = fingerprint
 
 
+class TraceConfig:
+    def __init__(self, *args, **kwargs):
+        pass
+
+
 StrOrURL = str
+LooseHeaders = dict
+LooseCookies = dict
 
 
 class ClientResponseError(ClientError):
     def __init__(self, request_info=None, history=(), *, code=None, status=None, message="", headers=None):
-        self.request_info = request_info
+        self.request_info = request_info or RequestInfo()
         self.history = history
         self.status = status if status is not None else (code or 0)
         self.code = self.status
         self.message = message
         self.headers = headers
         super().__init__(f"{self.status}, message={message!r}")
+
+
+class ClientHttpProxyError(ClientResponseError):
+    pass
 
 
 class ContentTypeError(ClientResponseError):
@@ -799,6 +1078,12 @@ class ClientTimeout:
         self.ceil_threshold = ceil_threshold
 
 
+class ClientWSTimeout:
+    def __init__(self, ws_receive=None, ws_close=10.0):
+        self.ws_receive = ws_receive
+        self.ws_close = ws_close
+
+
 class BaseConnector:
     def __init__(self, *args, **kwargs):
         self._closed = False
@@ -812,6 +1097,14 @@ class BaseConnector:
 
 
 class TCPConnector(BaseConnector):
+    pass
+
+
+class UnixConnector(BaseConnector):
+    pass
+
+
+class NamedPipeConnector(BaseConnector):
     pass
 
 
@@ -833,6 +1126,19 @@ class AbstractResolver:
     pass
 
 
+class DefaultResolver(AbstractResolver):
+    def __init__(self, *args, **kwargs):
+        pass
+
+
+class AsyncResolver(DefaultResolver):
+    pass
+
+
+class ThreadedResolver(DefaultResolver):
+    pass
+
+
 class Payload:
     def __init__(self, value, content_type=None, filename=None, encoding="utf-8", **kwargs):
         self._value = value
@@ -841,11 +1147,19 @@ class Payload:
         self.encoding = encoding
 
 
+class BytesPayload(Payload):
+    pass
+
+
 class BytesIOPayload(Payload):
     pass
 
 
 class StringPayload(Payload):
+    pass
+
+
+class JsonPayload(Payload):
     pass
 
 
@@ -909,6 +1223,15 @@ class _CaseInsensitiveDict(dict):
         super().__setitem__(key, val)
         self._lower[str(key).lower()] = val
 
+    def __delitem__(self, key):
+        lower_key = str(key).lower()
+        self._lower.pop(lower_key, None)
+        for existing in list(self.keys()):
+            if str(existing).lower() == lower_key:
+                super().__delitem__(existing)
+                return
+        raise KeyError(key)
+
     def __getitem__(self, key):
         lower_key = str(key).lower()
         if lower_key in self._lower:
@@ -925,6 +1248,9 @@ class _CaseInsensitiveDict(dict):
         if default is not None:
             return default
         raise KeyError(key)
+
+    def copy(self):
+        return _CaseInsensitiveDict(self)
 
     def __contains__(self, key):
         return str(key).lower() in self._lower
@@ -966,12 +1292,22 @@ class _StreamReader:
         return line
 
 
+def _to_url_obj(raw_url: str):
+    try:
+        from yarl import URL
+        return URL(raw_url)
+    except Exception:
+        return raw_url
+
+
 class ClientResponse:
     def __init__(self, method, url, status, reason, headers, body_bytes):
         self.method = method
-        self.url = url
+        self.url = _to_url_obj(str(url))
+        self.real_url = self.url
         self.status = int(status)
         self.reason = reason or ""
+        self.version = HttpVersion11
         self.headers = _CaseInsensitiveDict(headers or {})
         self.raw_headers = tuple(
             (key.encode("latin1"), str(val).encode("latin1"))
@@ -981,13 +1317,18 @@ class ClientResponse:
         self.content = _StreamReader(body_bytes)
         content_type_header = self.headers.get("content-type", "") or ""
         self.content_type = content_type_header.split(";")[0].strip().lower()
+        self.cookies = {}
         self.history = ()
-        self.request_info = None
+        self.request_info = RequestInfo(url=self.url, method=method, headers=self.headers, real_url=self.url)
         self._closed = False
 
     @property
     def ok(self):
         return self.status < 400
+
+    @property
+    def charset(self):
+        return "utf-8"
 
     async def read(self):
         return self._body
@@ -997,6 +1338,8 @@ class ClientResponse:
 
     async def json(self, *, encoding=None, loads=json.loads, content_type="application/json"):
         raw_text = await self.text(encoding=encoding)
+        if not raw_text.strip():
+            return None
         return loads(raw_text)
 
     def raise_for_status(self):
@@ -1023,10 +1366,12 @@ class ClientResponse:
 
 
 class ClientWebSocketResponse:
-    def __init__(self, ws_id):
+    def __init__(self, ws_id=None, *args, **kwargs):
         self._ws_id = ws_id
         self._closed = False
         self._close_code = None
+        self._exception = None
+        self._protocol = None
 
     @property
     def closed(self):
@@ -1035,6 +1380,13 @@ class ClientWebSocketResponse:
     @property
     def close_code(self):
         return self._close_code
+
+    @property
+    def protocol(self):
+        return self._protocol
+
+    def exception(self):
+        return self._exception
 
     async def send_str(self, data, compress=None):
         send_fn = getattr(sys.modules["__main__"], "gateway_ws_send")
@@ -1051,13 +1403,26 @@ class ClientWebSocketResponse:
     async def ping(self, message=b""):
         pass
 
+    async def pong(self, message=b""):
+        pass
+
     async def receive(self, timeout=None):
         recv_fn = getattr(sys.modules["__main__"], "gateway_ws_recv")
-        coro = recv_fn(self._ws_id)
-        raw = await (asyncio.wait_for(coro, timeout=timeout) if timeout else coro)
+        timeout_ms = 0
+        if timeout is not None:
+            try:
+                t_val = float(timeout)
+                if t_val > 0:
+                    timeout_ms = int(t_val * 1000)
+            except Exception:
+                timeout_ms = 0
+
+        raw = await recv_fn(self._ws_id, timeout_ms)
         event = json.loads(str(raw) or "{}")
         event_type = event.get("type")
 
+        if event_type == "timeout":
+            raise asyncio.TimeoutError()
         if event_type == "text":
             return WSMessage(WSMsgType.TEXT, event.get("data", ""))
         if event_type == "binary":
@@ -1067,7 +1432,9 @@ class ClientWebSocketResponse:
         if event_type == "close":
             self._close_code = event.get("closeCode", 1000)
             return WSMessage(WSMsgType.CLOSE, self._close_code, event.get("reason", ""))
-        return WSMessage(WSMsgType.ERROR, event.get("error", "WebSocket error"))
+        err = ClientError(event.get("error", "WebSocket error"))
+        self._exception = err
+        return WSMessage(WSMsgType.ERROR, err)
 
     async def receive_str(self, *, timeout=None):
         msg = await self.receive(timeout=timeout)
@@ -1086,7 +1453,7 @@ class ClientWebSocketResponse:
         self._closed = True
         self._close_code = code
         close_fn = getattr(sys.modules.get("__main__"), "gateway_ws_close", None)
-        if close_fn:
+        if close_fn and self._ws_id:
             await close_fn(self._ws_id, int(code))
         return True
 
@@ -1128,13 +1495,23 @@ class _RequestContext:
             self._obj.release()
 
 
+_RequestContextManager = _RequestContext
+
+
 def _append_params(url: str, params):
     if not params:
         return url
     parts = urlsplit(url)
     existing = parse_qsl(parts.query, keep_blank_values=True)
     pairs = params.items() if isinstance(params, dict) else params
-    extra = [(str(key), str(val)) for key, val in pairs if val is not None]
+    extra = []
+    for key, val in pairs:
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            extra.append((str(key), "true" if val else "false"))
+        else:
+            extra.append((str(key), str(val)))
     query = urlencode(existing + extra)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
@@ -1207,6 +1584,7 @@ class ClientSession:
         auth=None,
         raise_for_status=False,
         trust_env=False,
+        ws_response_class=ClientWebSocketResponse,
         **kwargs,
     ):
         self._base_url = str(base_url) if base_url else None
@@ -1219,6 +1597,7 @@ class ClientSession:
         self._json_serialize = json_serialize
         self._default_auth = auth
         self._raise_for_status = raise_for_status
+        self._ws_response_class = ws_response_class or ClientWebSocketResponse
         self._closed = False
 
     @property
@@ -1242,7 +1621,7 @@ class ClientSession:
 
     def _timeout_ms(self, timeout):
         if timeout is None:
-            value = self._timeout.total
+            value = self._timeout.total or self._timeout.sock_read or self._timeout.connect
         elif isinstance(timeout, ClientTimeout):
             value = timeout.total or timeout.sock_read or timeout.connect
         else:
@@ -1303,10 +1682,24 @@ class ClientSession:
             )
             if "content-type" not in lower_keys:
                 merged_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        elif isinstance(data, (list, tuple)):
+            payload["bodyText"] = urlencode(
+                [(str(k), str(v)) for k, v in data if v is not None]
+            )
+            if "content-type" not in lower_keys:
+                merged_headers["Content-Type"] = "application/x-www-form-urlencoded"
         elif isinstance(data, (bytes, bytearray)):
             payload["bodyBase64"] = base64.b64encode(bytes(data)).decode("ascii")
         elif isinstance(data, str):
             payload["bodyText"] = data
+        elif hasattr(data, "read"):
+            raw = data.read()
+            if inspect.isawaitable(raw):
+                raw = await raw
+            if isinstance(raw, str):
+                payload["bodyText"] = raw
+            else:
+                payload["bodyBase64"] = base64.b64encode(bytes(raw)).decode("ascii")
 
         http_fn = getattr(sys.modules["__main__"], "gateway_http_request")
         raw_res = await http_fn(json_dumps_safe(payload))
@@ -1356,19 +1749,31 @@ class ClientSession:
     def options(self, url, **kwargs):
         return self.request("OPTIONS", url, **kwargs)
 
-    async def _do_ws(self, url, *, headers=None, protocols=(), **kwargs):
-        full_url = urljoin(self._base_url, str(url)) if self._base_url else str(url)
+    async def _do_ws(self, url, *, headers=None, protocols=(), params=None, **kwargs):
+        base_joined = urljoin(self._base_url, str(url)) if self._base_url else str(url)
+        full_url = _append_params(base_joined, params)
         ws_fn = getattr(sys.modules["__main__"], "gateway_ws_connect")
+
+        merged_headers = {str(k): str(v) for k, v in self._default_headers.items()}
+        if headers:
+            for key, val in dict(headers).items():
+                if val is not None:
+                    merged_headers[str(key)] = str(val)
+
         cfg = {
             "url": full_url,
-            "headers": dict(headers or {}),
+            "headers": merged_headers,
             "protocols": list(protocols or []),
         }
         raw = await ws_fn(json_dumps_safe(cfg))
         res = json_loads_safe(str(raw) or "{}")
         if not res.get("ok"):
             raise ClientConnectorError(full_url, OSError(res.get("error") or "WS connect failed"))
-        return ClientWebSocketResponse(res["wsId"])
+
+        ws_cls = self._ws_response_class or ClientWebSocketResponse
+        ws = ws_cls.__new__(ws_cls)
+        ClientWebSocketResponse.__init__(ws, res["wsId"])
+        return ws
 
     def ws_connect(self, url, **kwargs):
         return _RequestContext(self._do_ws(url, **kwargs))

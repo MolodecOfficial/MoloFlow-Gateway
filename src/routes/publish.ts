@@ -1,4 +1,3 @@
-// src/routes/publish.ts
 import type {FastifyInstance} from 'fastify'
 import {timingSafeEqual} from 'node:crypto'
 import {type GatewayModuleBundle, getEndpoints} from '../database/mongo.js'
@@ -8,6 +7,7 @@ import {
     getGatewayBotStatus,
     isBotPythonCode,
     loadModuleBundleFromDb,
+    mergeBundleWithVendor,
     startGatewayPythonBot,
     stopGatewayPythonBot
 } from '../plugins/pythonManager.js'
@@ -18,6 +18,17 @@ function verifyPublishKey(token: unknown): boolean {
     const b = Buffer.from(env.GATEWAY_PUBLISH_KEY)
     if (a.length !== b.length || a.length === 0) return false
     return timingSafeEqual(a, b)
+}
+
+async function startBotWithQuickWait(bundle: GatewayModuleBundle, slug: string, file?: string) {
+    const startPromise = startGatewayPythonBot(bundle, slug, file)
+    startPromise.catch(() => {
+    })
+    await Promise.race([
+        startPromise,
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+    ])
+    return getGatewayBotStatus(bundle.enterpriseId, bundle.moduleId)
 }
 
 export async function publishRoutes(app: FastifyInstance) {
@@ -53,10 +64,10 @@ export async function publishRoutes(app: FastifyInstance) {
         const endpoints = await getEndpoints()
         const endpointId = body.endpointId || `${body.enterpriseId}_${body.slug}`
 
-        let bundle = body.moduleBundle || null
-        if (!bundle && body.moduleId) {
-            bundle = await loadModuleBundleFromDb(body.enterpriseId, body.moduleId)
-        }
+        const fresh = body.moduleId
+            ? await loadModuleBundleFromDb(body.enterpriseId, body.moduleId)
+            : null
+        const bundle = mergeBundleWithVendor(fresh, body.moduleBundle)
 
         const format = body.format || bundle?.format || 'js'
         const isBot = body.isBot ?? (format === 'py' && bundle ? isBotPythonCode(bundle.code, bundle.files) : false)
@@ -94,8 +105,8 @@ export async function publishRoutes(app: FastifyInstance) {
 
         let botStatus = null
         if (format === 'py' && isBot && bundle) {
-            const started = await startGatewayPythonBot(bundle, body.slug, body.file)
-            botStatus = {status: started.status, pid: started.pid}
+            const st = await startBotWithQuickWait(bundle, body.slug, body.file)
+            botStatus = {status: st?.status || 'starting', pid: st?.pid}
         }
 
         return {
@@ -133,7 +144,6 @@ export async function publishRoutes(app: FastifyInstance) {
         return {success: true, unpublished: true}
     })
 
-    // Управление Python-ботами с основного сервера MoloFlow
     app.post('/api/v1/bots', async (request, reply) => {
         const token = request.headers['x-gateway-publish-key']
         if (!verifyPublishKey(token)) {
@@ -157,17 +167,19 @@ export async function publishRoutes(app: FastifyInstance) {
             return {success: true, status: getGatewayBotStatus(body.enterpriseId, body.moduleId)}
         }
 
-        const bundle = body.moduleBundle || await loadModuleBundleFromDb(body.enterpriseId, body.moduleId)
+        const fresh = await loadModuleBundleFromDb(body.enterpriseId, body.moduleId)
+        const bundle = mergeBundleWithVendor(fresh, body.moduleBundle)
         if (!bundle) {
             return reply.code(404).send({success: false, error: 'Module bundle not found'})
         }
 
-        const bot = await startGatewayPythonBot(bundle, body.slug || `py/${bundle.fileName}`)
+        const st = await startBotWithQuickWait(bundle, body.slug || `py/${bundle.fileName}`)
         return {
             success: true,
-            running: bot.status === 'running',
-            pid: bot.pid,
-            logs: bot.logs
+            running: st?.running ?? true,
+            status: st?.status || 'starting',
+            pid: st?.pid,
+            logs: st?.logs || []
         }
     })
 }

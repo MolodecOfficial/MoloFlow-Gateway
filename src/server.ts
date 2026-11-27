@@ -1,8 +1,15 @@
-// src/server.ts
 import {createApp} from './app.js'
 import {env} from './config/env.js'
 import {connectDatabase} from './database/mongo.js'
 import {initGatewayPythonBots, startGatewayKeepAlive} from './plugins/pythonManager.js'
+
+process.on('unhandledRejection', (reason) => {
+    console.error('[Gateway] Unhandled Promise Rejection (процесс защищён):', reason)
+})
+
+process.on('uncaughtException', (error) => {
+    console.error('[Gateway] Uncaught Exception (процесс защищён):', error)
+})
 
 async function start() {
     await connectDatabase()
@@ -15,8 +22,12 @@ async function start() {
     })
 
     console.log('MoloFlow Gateway started on port', env.PORT)
-    await initGatewayPythonBots()
     startGatewayKeepAlive(env.GATEWAY_PUBLIC_URL)
+
+    // Запускаем ботов асинхронно, чтобы сервер сразу принимал /health и API-запросы
+    void initGatewayPythonBots().catch((err) => {
+        console.error('[Gateway] Ошибка фоновой инициализации ботов:', err)
+    })
 }
 
 start().catch(error => {

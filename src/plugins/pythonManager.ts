@@ -1,4 +1,3 @@
-// src/plugins/pythonManager.ts
 import {type ChildProcessWithoutNullStreams, spawn, spawnSync} from 'node:child_process'
 import fs from 'node:fs/promises'
 import nodeFs from 'node:fs'
@@ -12,10 +11,13 @@ import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js
 import {
     AIOHTTP_WASM_TRANSPORT_PY,
     attachNodeNetworkBridges,
+    closeBotWebSockets,
     computeDepsHash,
+    getPyodideLockfilePackages,
     normalizePkgName,
     resolvePyodideDeps,
     STDLIB_IGNORED,
+    WASM_BRIDGED_PACKAGES,
 } from './pyodideTransport.js'
 
 // Защита от EACCES на read-only серверных ФС (Vercel / Serverless / контейнеры)
@@ -49,11 +51,12 @@ export interface ManagedPythonBot {
     name: string
     engine: 'native-python' | 'node-pyodide'
     pid?: number
-    status: 'running' | 'stopped' | 'error'
+    status: 'starting' | 'running' | 'stopped' | 'error'
     startedAt: number
     lastHeartbeat: number
     logs: string[]
     lastError?: string
+    lastErrorAt?: number
     process?: ChildProcessWithoutNullStreams
     manuallyStopped?: boolean
 }
@@ -68,10 +71,17 @@ const vendorCacheByBot = new Map<string, {
 }>()
 const installedNativeDirs = new Map<string, string>()
 const loadedPyodidePkgs = new Set<string>()
+const botLogSinks = new Map<string, (line: string) => void>()
 
 let detectedPythonBin: string | null | undefined = undefined
 let pyodideInstancePromise: Promise<any> | null = null
+let pyodideVersionTuple: number[] = [3, 12]
+let pyodideLockfilePkgs = new Set<string>()
+let activePyodideStdoutSink: ((line: string) => void) | null = null
 let keepAliveStarted = false
+let hotReloadStarted = false
+let lastAliveCheckAt = 0
+let aliveCheckInFlight: Promise<{ checked: number; revived: number }> | null = null
 
 function botKey(enterpriseId: string, moduleId: string) {
     return `${enterpriseId}_${moduleId}`
@@ -108,8 +118,8 @@ async function acquireBotLock(key: string, runId: string): Promise<void> {
         const db = await connectDatabase()
         await db.collection('gateway_bot_locks').updateOne(
             {_id: key as any},
-            { $set: { runId, updatedAt: new Date() } },
-            { upsert: true }
+            {$set: {runId, updatedAt: new Date()}},
+            {upsert: true}
         )
     } catch {
         // ignore
@@ -144,7 +154,7 @@ export function findPythonExecutable(): string | null {
 
     for (const cmd of candidates) {
         try {
-            const res = spawnSync(cmd, ['--version'], { timeout: 3000, encoding: 'utf8' })
+            const res = spawnSync(cmd, ['--version'], {timeout: 3000, encoding: 'utf8'})
             if (res.status === 0 && (res.stdout.includes('Python 3') || res.stderr.includes('Python 3'))) {
                 detectedPythonBin = cmd
                 return cmd
@@ -459,20 +469,19 @@ db = MoloDB()
 `
 
 // ---------------------------------------------------------------------------
-// Pyodide Bootstrap (без фейковых aiogram/discord, только moloflow_db + aiohttp)
+// Pyodide Bootstrap (moloflow_db + полный aiohttp WASM-мост + изоляция путей)
 // ---------------------------------------------------------------------------
 const GATEWAY_PYODIDE_BOOTSTRAP = String.raw`
 import asyncio
-import base64
 import importlib
 import inspect
-import io
 import json
 import logging
 import os
 import shutil
 import socket
 import sys
+import time
 import traceback
 import types
 import zipfile
@@ -507,32 +516,35 @@ except Exception:
     _ssl_mod.create_default_context = lambda *args, **kwargs: _WasmSSLContext()
     sys.modules["ssl"] = _ssl_mod
 
+GATEWAY_SITE_DIR = "/home/pyodide/gateway_site"
 _BOT_TASKS = {}
 _BOT_WATCHDOGS = {}
-_BOT_LOGGERS = {}
 _ACTIVE_RUN_IDS = {}
+_BOT_SYS_PATHS = {}
 
 
 def _emit_log(bot_key, text):
-    cb = _BOT_LOGGERS.get(bot_key)
-    if cb and text:
-        cb(str(text))
+    fn = getattr(sys.modules.get("__main__"), "gateway_bot_log", None)
+    if fn and text:
+        try:
+            fn(str(bot_key), str(text))
+        except Exception:
+            pass
 
 
 class _BotLogHandler(logging.Handler):
     def emit(self, record):
         msg = self.format(record)
-        for key in list(_BOT_LOGGERS.keys()):
+        for key in list(_ACTIVE_RUN_IDS.keys()):
             _emit_log(key, msg)
 
 
 def _setup_gateway_base(molodb_code, aiohttp_code):
-    site_dir = "/home/pyodide/gateway_site"
-    aiohttp_dir = os.path.join(site_dir, "aiohttp")
+    aiohttp_dir = os.path.join(GATEWAY_SITE_DIR, "aiohttp")
     os.makedirs(aiohttp_dir, exist_ok=True)
 
     files_to_write = {
-        os.path.join(site_dir, "moloflow_db.py"): molodb_code,
+        os.path.join(GATEWAY_SITE_DIR, "moloflow_db.py"): molodb_code,
         os.path.join(aiohttp_dir, "__init__.py"): aiohttp_code,
         os.path.join(aiohttp_dir, "hdrs.py"): (
             "from aiohttp import USER_AGENT\n"
@@ -556,38 +568,55 @@ def _setup_gateway_base(molodb_code, aiohttp_code):
             "TRANSFER_ENCODING = 'Transfer-Encoding'\n"
         ),
         os.path.join(aiohttp_dir, "http.py"): (
-            "from aiohttp import SERVER_SOFTWARE, WSMsgType, WSMessage, WSCloseCode\n"
+            "from aiohttp import SERVER_SOFTWARE, WSMsgType, WSMessage, WSCloseCode, HttpVersion, HttpVersion10, HttpVersion11\n"
         ),
         os.path.join(aiohttp_dir, "http_websocket.py"): (
             "from aiohttp import WSMsgType, WSMessage, WSCloseCode\n"
         ),
         os.path.join(aiohttp_dir, "client_exceptions.py"): (
             "from aiohttp import (\n"
-            "    ClientError, ClientOSError, ClientConnectorError, ClientPayloadError,\n"
-            "    ServerDisconnectedError, ServerTimeoutError, ClientResponseError,\n"
-            "    ContentTypeError, WSServerHandshakeError, InvalidURL, TooManyRedirects,\n"
+            "    ClientError, ClientConnectionError, ClientOSError, ClientConnectorError,\n"
+            "    ClientConnectorCertificateError, ClientConnectorSSLError, ClientProxyConnectionError,\n"
+            "    ClientHttpProxyError, ClientPayloadError, ServerConnectionError, ServerDisconnectedError,\n"
+            "    ServerTimeoutError, ConnectionTimeoutError, SocketTimeoutError, ServerFingerprintMismatch,\n"
+            "    ClientResponseError, ContentTypeError, WSServerHandshakeError, InvalidURL,\n"
+            "    InvalidUrlClientError, NonHttpUrlClientError, RedirectClientError, TooManyRedirects,\n"
             ")\n"
         ),
         os.path.join(aiohttp_dir, "formdata.py"): "from aiohttp import FormData\n",
         os.path.join(aiohttp_dir, "helpers.py"): "from aiohttp import BasicAuth\n",
         os.path.join(aiohttp_dir, "client.py"): (
-            "from aiohttp import ClientSession, ClientResponse, ClientTimeout, ClientWebSocketResponse, request, RequestInfo, Fingerprint\n"
+            "from aiohttp import (\n"
+            "    ClientSession, ClientResponse, ClientTimeout, ClientWSTimeout,\n"
+            "    ClientWebSocketResponse, request, RequestInfo, Fingerprint, _RequestContextManager,\n"
+            ")\n"
         ),
-        os.path.join(aiohttp_dir, "connector.py"): "from aiohttp import BaseConnector, TCPConnector\n",
+        os.path.join(aiohttp_dir, "connector.py"): (
+            "from aiohttp import BaseConnector, TCPConnector, UnixConnector, NamedPipeConnector\n"
+        ),
         os.path.join(aiohttp_dir, "abc.py"): (
             "from aiohttp import AbstractCookieJar, AbstractResolver\n"
             "class Application:\n"
             "    pass\n"
         ),
         os.path.join(aiohttp_dir, "cookiejar.py"): "from aiohttp import CookieJar, DummyCookieJar\n",
+        os.path.join(aiohttp_dir, "resolver.py"): (
+            "from aiohttp import AbstractResolver, DefaultResolver, AsyncResolver, ThreadedResolver\n"
+        ),
+        os.path.join(aiohttp_dir, "tracing.py"): "from aiohttp import TraceConfig\n",
+        os.path.join(aiohttp_dir, "typedefs.py"): (
+            "from aiohttp import StrOrURL, LooseHeaders, LooseCookies\n"
+        ),
         os.path.join(aiohttp_dir, "payload.py"): (
-            "from aiohttp import Payload, BytesIOPayload, StringPayload, AsyncIterablePayload\n"
+            "from aiohttp import Payload, BytesPayload, BytesIOPayload, StringPayload, JsonPayload, AsyncIterablePayload\n"
         ),
         os.path.join(aiohttp_dir, "web.py"): (
             "class Application:\n    pass\n"
             "class Request:\n    pass\n"
             "class Response:\n    pass\n"
             "class StreamResponse:\n    pass\n"
+            "class WebSocketResponse:\n    pass\n"
+            "class HTTPException(Exception):\n    pass\n"
         ),
     }
 
@@ -595,8 +624,16 @@ def _setup_gateway_base(molodb_code, aiohttp_code):
         with open(file_path, "w", encoding="utf-8") as fh:
             fh.write(content)
 
-    if site_dir not in sys.path:
-        sys.path.append(site_dir)
+    while GATEWAY_SITE_DIR in sys.path:
+        sys.path.remove(GATEWAY_SITE_DIR)
+    sys.path.insert(0, GATEWAY_SITE_DIR)
+
+
+def _cleanup_bot_sys_path(bot_key):
+    prev_paths = _BOT_SYS_PATHS.pop(bot_key, [])
+    for p in prev_paths:
+        while p in sys.path:
+            sys.path.remove(p)
 
 
 async def _stop_bot_task_async(bot_key):
@@ -611,19 +648,29 @@ async def _stop_bot_task_async(bot_key):
             except BaseException:
                 pass
 
-    _BOT_LOGGERS.pop(bot_key, None)
+    _cleanup_bot_sys_path(bot_key)
     return True
 
 
-def _extract_b64_zip(b64_data, target_dir):
-    raw_bytes = base64.b64decode(b64_data)
+def _extract_zip_file_safe(zip_path, target_dir):
     os.makedirs(target_dir, exist_ok=True)
-    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
-        zf.extractall(target_dir)
-    return len(raw_bytes)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename.replace("\\", "/")
+            if not name or name.startswith("/") or ".." in name.split("/"):
+                continue
+            top = name.split("/", 1)[0].lower()
+            # Никогда не позволяем архивам перезаписывать WASM-мосты или класть нативные бинарники другой ОС
+            if top in ("aiohttp", "moloflow_db.py"):
+                continue
+            if name.endswith((".so", ".pyd", ".dll", ".dylib")):
+                continue
+            zf.extract(info, target_dir)
 
 
-def _prepare_bot_workspace(bot_key, enterprise_id, files_json, vendor_zip_base64="", extra_wheels_json="[]"):
+def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_json="[]"):
+    _cleanup_bot_sys_path(bot_key)
+
     bot_dir = f"/home/pyodide/bots/{bot_key}"
     if os.path.isdir(bot_dir):
         shutil.rmtree(bot_dir, ignore_errors=True)
@@ -632,40 +679,76 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, vendor_zip_base64
     site_packages = os.path.join(bot_dir, "site-packages")
     os.makedirs(site_packages, exist_ok=True)
 
-    if vendor_zip_base64 and len(str(vendor_zip_base64).strip()) > 0:
+    # Распаковываем временные архивы (.whl / vendor.zip), записанные JS через py.FS.writeFile, и сразу удаляем их
+    for whl in json.loads(wheel_entries_json or "[]"):
+        tmp_path = whl.get("tmpPath", "")
+        label = whl.get("label", "package")
         try:
-            size = _extract_b64_zip(vendor_zip_base64, site_packages)
-            _emit_log(bot_key, f"Распакован vendor.zip ({size} байт)")
+            if tmp_path and os.path.isfile(tmp_path):
+                _extract_zip_file_safe(tmp_path, site_packages)
+                _emit_log(bot_key, f"Установлен {label}")
         except Exception as err:
-            _emit_log(bot_key, f"Ошибка распаковки vendor.zip: {err}")
+            _emit_log(bot_key, f"Ошибка распаковки {label}: {err}")
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
 
-    for whl in json.loads(extra_wheels_json or "[]"):
-        try:
-            _extract_b64_zip(whl["base64"], site_packages)
-            _emit_log(bot_key, f"Установлен {whl['name']}=={whl['version']} из PyPI")
-        except Exception as err:
-            _emit_log(bot_key, f"Ошибка распаковки {whl.get('name')}: {err}")
+    # Гарантируем отсутствие конфликтующих копий в site-packages
+    for forbidden in ("aiohttp", "moloflow_db.py"):
+        fp = os.path.join(site_packages, forbidden)
+        if os.path.isdir(fp):
+            shutil.rmtree(fp, ignore_errors=True)
+        elif os.path.isfile(fp):
+            os.unlink(fp)
 
     local_modules = set()
-    for file_item in json.loads(files_json):
-        dest_path = os.path.join(bot_dir, file_item["path"])
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-        with open(dest_path, "w", encoding="utf-8") as fh:
-            fh.write(file_item["code"])
-        if file_item["path"].endswith(".py"):
-            local_modules.add(os.path.splitext(os.path.basename(file_item["path"]))[0])
+    written_files = []
+    extra_sub_dirs = []
 
-    for path_item in (site_packages, bot_dir):
-        while path_item in sys.path:
-            sys.path.remove(path_item)
-    sys.path.insert(0, site_packages)
-    sys.path.insert(0, bot_dir)
+    for file_item in json.loads(files_json):
+        rel_path = str(file_item.get("path") or "").strip().lstrip("/")
+        if not rel_path or ".." in rel_path.split("/"):
+            continue
+        dest_path = os.path.join(bot_dir, rel_path)
+        parent_dir = os.path.dirname(dest_path)
+        os.makedirs(parent_dir, exist_ok=True)
+        with open(dest_path, "w", encoding="utf-8") as fh:
+            fh.write(file_item.get("code") or "")
+        written_files.append(rel_path)
+        if rel_path.endswith(".py"):
+            local_modules.add(os.path.splitext(os.path.basename(rel_path))[0])
+            if parent_dir != bot_dir and parent_dir not in extra_sub_dirs:
+                extra_sub_dirs.append(parent_dir)
+
+    _emit_log(bot_key, f"Файлы модуля ({len(written_files)}): {', '.join(sorted(written_files))}")
+
+    # Правильный порядок sys.path:
+    # 1. bot_dir (+ подпапки проекта с .py файлами)
+    # 2. GATEWAY_SITE_DIR (moloflow_db и aiohttp WASM-мост — ВСЕГДА выше site-packages!)
+    # 3. site_packages (pure-Python зависимости из PyPI)
+    ordered_paths = [bot_dir, *extra_sub_dirs, GATEWAY_SITE_DIR, site_packages]
+    for p in ordered_paths:
+        while p in sys.path:
+            sys.path.remove(p)
+    for p in reversed(ordered_paths):
+        sys.path.insert(0, p)
+
+    _BOT_SYS_PATHS[bot_key] = [bot_dir, *extra_sub_dirs, site_packages]
     os.chdir(bot_dir)
 
+    # Сбрасываем кэш локальных модулей бота и возможный битый кэш aiohttp
     for mod_name, mod_obj in list(sys.modules.items()):
         mod_file = str(getattr(mod_obj, "__file__", "") or "")
-        if mod_file.startswith(bot_dir) or mod_name in local_modules:
+        if (
+            mod_file.startswith(bot_dir)
+            or mod_name in local_modules
+            or ((mod_name == "aiohttp" or mod_name.startswith("aiohttp.")) and not mod_file.startswith(GATEWAY_SITE_DIR))
+        ):
             del sys.modules[mod_name]
+
     importlib.invalidate_caches()
 
     import moloflow_db
@@ -679,31 +762,35 @@ async def _launch_bot_in_pyodide(
     enterprise_id,
     entry_file,
     files_json,
-    log_cb,
-    vendor_zip_base64="",
-    extra_wheels_json="[]",
+    wheel_entries_json="[]",
 ):
     await _stop_bot_task_async(bot_key)
     _ACTIVE_RUN_IDS[bot_key] = run_id
-    _BOT_LOGGERS[bot_key] = log_cb
 
     root_logger = logging.getLogger()
     root_logger.setLevel(logging.INFO)
-    for existing_handler in list(root_logger.handlers):
-        root_logger.removeHandler(existing_handler)
-    handler = _BotLogHandler()
-    handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
-    root_logger.addHandler(handler)
+    if not any(isinstance(h, _BotLogHandler) for h in root_logger.handlers):
+        for existing_handler in list(root_logger.handlers):
+            root_logger.removeHandler(existing_handler)
+        handler = _BotLogHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+        root_logger.addHandler(handler)
 
-    bot_dir = _prepare_bot_workspace(bot_key, enterprise_id, files_json, vendor_zip_base64, extra_wheels_json)
+    bot_dir = _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_json)
     target_path = os.path.join(bot_dir, entry_file)
+    if not os.path.isfile(target_path):
+        _emit_log(bot_key, f"ERROR: Входной файл «{entry_file}» не найден в {bot_dir}")
+        return False
+
     with open(target_path, "r", encoding="utf-8") as fh:
         source = fh.read()
 
     import moloflow_db
 
     async def _runner():
+        retry_delay = 5
         while _ACTIVE_RUN_IDS.get(bot_key) == run_id:
+            started_ts = time.monotonic()
             try:
                 os.chdir(bot_dir)
                 namespace = {
@@ -724,11 +811,20 @@ async def _launch_bot_in_pyodide(
                 break
             except asyncio.CancelledError:
                 break
-            except Exception as err:
+            except (SyntaxError, IndentationError, ModuleNotFoundError, ImportError) as err:
                 if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
                     break
                 _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
-                await asyncio.sleep(5)
+                # Не спамим CPU на фатальной ошибке кода/импорта — ждём дольше (hot-reload перезапустит сразу при правке)
+                await asyncio.sleep(30)
+            except Exception as err:
+                if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                    break
+                if time.monotonic() - started_ts > 60:
+                    retry_delay = 5
+                _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 30)
 
     task = asyncio.create_task(_runner())
     _BOT_TASKS[bot_key] = task
@@ -736,7 +832,7 @@ async def _launch_bot_in_pyodide(
     async def _watchdog():
         check_fn = getattr(sys.modules.get("__main__"), "gateway_check_lock", None)
         while _ACTIVE_RUN_IDS.get(bot_key) == run_id and not task.done():
-            await asyncio.sleep(10)
+            await asyncio.sleep(15)
             if not check_fn:
                 continue
             try:
@@ -758,13 +854,10 @@ async def _run_script_once_in_pyodide(
     entry_file,
     files_json,
     context_json,
-    log_cb,
-    vendor_zip_base64="",
-    extra_wheels_json="[]",
+    wheel_entries_json="[]",
 ):
-    _BOT_LOGGERS[run_key] = log_cb
     try:
-        bot_dir = _prepare_bot_workspace(run_key, enterprise_id, files_json, vendor_zip_base64, extra_wheels_json)
+        bot_dir = _prepare_bot_workspace(run_key, enterprise_id, files_json, wheel_entries_json)
         target_path = os.path.join(bot_dir, entry_file)
         with open(target_path, "r", encoding="utf-8") as fh:
             source = fh.read()
@@ -793,7 +886,7 @@ async def _run_script_once_in_pyodide(
     except Exception as err:
         return json.dumps({"ok": False, "error": f"{err}\n{traceback.format_exc()}"}, ensure_ascii=False)
     finally:
-        _BOT_LOGGERS.pop(run_key, None)
+        _cleanup_bot_sys_path(run_key)
         shutil.rmtree(f"/home/pyodide/bots/{run_key}", ignore_errors=True)
 `
 
@@ -801,10 +894,27 @@ async function getGatewayPyodide() {
     if (!pyodideInstancePromise) {
         pyodideInstancePromise = (async () => {
             // @ts-ignore
-            const { loadPyodide } = await import('pyodide')
+            const {loadPyodide} = await import('pyodide')
             const cacheDir = path.join(os.tmpdir(), 'pyodide_cache')
-            await fs.mkdir(cacheDir, { recursive: true })
+            await fs.mkdir(cacheDir, {recursive: true}).catch(() => {
+            })
             const py = await loadPyodide({packageCacheDir: cacheDir})
+
+            py.setStdout({
+                batched: (text: string) => {
+                    if (activePyodideStdoutSink) activePyodideStdoutSink(text)
+                }
+            })
+            py.setStderr({
+                batched: (text: string) => {
+                    if (activePyodideStdoutSink) activePyodideStdoutSink(text)
+                }
+            })
+
+            py.globals.set('gateway_bot_log', (bKey: string, text: string) => {
+                const sink = botLogSinks.get(String(bKey))
+                if (sink) sink(String(text))
+            })
 
             py.globals.set('gateway_db_op', async (enterpriseId: string, dbName: string, colName: string, bodyJson: string) => {
                 try {
@@ -827,7 +937,21 @@ async function getGatewayPyodide() {
             })
 
             await py.runPythonAsync(GATEWAY_PYODIDE_BOOTSTRAP)
-            py.globals.get('_setup_gateway_base')(MOLOFLOW_DB_PY_SOURCE, AIOHTTP_WASM_TRANSPORT_PY)
+
+            const verStr = String(py.runPython('import sys; f"{sys.version_info[0]}.{sys.version_info[1]}"') || '3.12')
+            const verParts = verStr.split('.').map(Number)
+            if (verParts.length >= 2 && Number.isFinite(verParts[0]) && Number.isFinite(verParts[1])) {
+                pyodideVersionTuple = [verParts[0], verParts[1]]
+            }
+            pyodideLockfilePkgs = getPyodideLockfilePackages(py)
+
+            const setupFn = py.globals.get('_setup_gateway_base')
+            try {
+                setupFn(MOLOFLOW_DB_PY_SOURCE, AIOHTTP_WASM_TRANSPORT_PY)
+            } finally {
+                setupFn?.destroy?.()
+            }
+
             return py
         })().catch((err) => {
             pyodideInstancePromise = null
@@ -842,26 +966,81 @@ async function ensurePyodideNativePackages(
     packages: string[],
     pushLog: (msg: string) => void
 ) {
+    const alreadyInPy = new Set<string>(
+        Object.keys(py?.loadedPackages || {}).map(normalizePkgName)
+    )
+
     const toLoad = packages
         .map(pkg => normalizePkgName(pkg))
-        .filter(pkg => pkg && !loadedPyodidePkgs.has(pkg) && pkg !== 'pydantic-core')
+        .filter(pkg =>
+            pkg &&
+            !WASM_BRIDGED_PACKAGES.has(pkg) &&
+            !loadedPyodidePkgs.has(pkg) &&
+            !alreadyInPy.has(pkg) &&
+            pkg !== 'pydantic-core' &&
+            (pyodideLockfilePkgs.size === 0 || pyodideLockfilePkgs.has(pkg))
+        )
 
-    for (const pkg of toLoad) {
+    if (!toLoad.length) {
+        return
+    }
+
+    const prevSink = activePyodideStdoutSink
+    activePyodideStdoutSink = pushLog
+    try {
+        pushLog(`[Gateway] Загрузка WASM-пакетов Pyodide: ${toLoad.join(', ')}...`)
         try {
-            pushLog(`[Gateway] Загрузка WASM-пакета «${pkg}» в Pyodide...`)
-            await py.loadPackage(pkg)
-            loadedPyodidePkgs.add(pkg)
-        } catch (err: any) {
+            await py.loadPackage(toLoad)
+            for (const pkg of toLoad) loadedPyodidePkgs.add(pkg)
+            return
+        } catch {
+            // Если один из пакетов в батче не загрузился — грузим по одному, не валя остальные
+        }
+
+        for (const pkg of toLoad) {
             try {
-                await py.loadPackage('micropip')
-                const micropip = py.pyimport('micropip')
-                await micropip.install(pkg, false)
+                await py.loadPackage(pkg)
                 loadedPyodidePkgs.add(pkg)
-            } catch (err2: any) {
-                pushLog(`[Gateway] Предупреждение загрузки «${pkg}»: ${err2?.message || err?.message || err}`)
+            } catch (err: any) {
+                pushLog(`[Gateway] Предупреждение загрузки WASM-пакета «${pkg}»: ${err?.message || err}`)
             }
         }
+    } finally {
+        activePyodideStdoutSink = prevSink
     }
+}
+
+function stageArchivesIntoPyodideFs(
+    py: any,
+    runTag: string,
+    vendorZipBase64: string | undefined,
+    extraWheels: Array<{ name: string; version: string; bytes: Uint8Array }>
+): Array<{ tmpPath: string; label: string }> {
+    const entries: Array<{ tmpPath: string; label: string }> = []
+    try {
+        py.FS.mkdir('/tmp')
+    } catch {
+        // already exists
+    }
+
+    if (vendorZipBase64 && vendorZipBase64.trim().length > 0) {
+        try {
+            const buf = Buffer.from(vendorZipBase64, 'base64')
+            const tmpPath = `/tmp/${runTag}_vendor.zip`
+            py.FS.writeFile(tmpPath, new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength))
+            entries.push({tmpPath, label: `vendor.zip (${buf.byteLength} байт)`})
+        } catch {
+            // ignore broken vendor zip
+        }
+    }
+
+    extraWheels.forEach((whl, idx) => {
+        const tmpPath = `/tmp/${runTag}_whl_${idx}.whl`
+        py.FS.writeFile(tmpPath, whl.bytes)
+        entries.push({tmpPath, label: `${whl.name}==${whl.version} из PyPI`})
+    })
+
+    return entries
 }
 
 // ---------------------------------------------------------------------------
@@ -935,7 +1114,7 @@ if __name__ == "__main__":
 
 async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride?: string) {
     const baseDir = path.join(os.tmpdir(), 'moloflow_gateway_py', `${bundle.enterpriseId}_${bundle.moduleId}`)
-    await fs.mkdir(baseDir, { recursive: true })
+    await fs.mkdir(baseDir, {recursive: true})
 
     const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
     await fs.writeFile(path.join(baseDir, mainFileName), bundle.code || '', 'utf8')
@@ -949,7 +1128,7 @@ async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride
             continue
         }
         const fullPath = path.join(baseDir, rel)
-        await fs.mkdir(path.dirname(fullPath), { recursive: true })
+        await fs.mkdir(path.dirname(fullPath), {recursive: true})
         await fs.writeFile(fullPath, file.code || '', 'utf8')
     }
 
@@ -957,7 +1136,7 @@ async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride
     await fs.writeFile(path.join(baseDir, '_molo_runner.py'), PY_RUNNER_WRAPPER, 'utf8')
 
     const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
-    return { workDir: baseDir, entryFile }
+    return {workDir: baseDir, entryFile}
 }
 
 async function installNativeDependencies(
@@ -1064,6 +1243,8 @@ export async function startGatewayPythonBot(
             }
         }
 
+        bundleFingerprints.set(key, computeBundleHash(bundle))
+
         const pyBin = findPythonExecutable()
         const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
         const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
@@ -1077,7 +1258,7 @@ export async function startGatewayPythonBot(
             name: bundle.name,
             engine: pyBin ? 'native-python' : 'node-pyodide',
             pid: Math.floor(4000 + Math.random() * 5000),
-            status: 'running',
+            status: 'starting',
             startedAt: Date.now(),
             lastHeartbeat: Date.now(),
             logs: [],
@@ -1097,11 +1278,12 @@ export async function startGatewayPythonBot(
         }
 
         activeBots.set(key, botState)
+        botLogSinks.set(key, pushLog)
 
         // ВАРИАНТ 1: Нативный Python 3
         if (pyBin) {
             try {
-                const { workDir, entryFile: nativeEntry } = await prepareNativeWorkspace(bundle, entryOverride)
+                const {workDir, entryFile: nativeEntry} = await prepareNativeWorkspace(bundle, entryOverride)
                 const depsDir = await installNativeDependencies(pyBin, workDir, bundle.dependencies, pushLog)
                 const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
                 const gatewayApiUrl = `http://127.0.0.1:${env.PORT}`
@@ -1157,45 +1339,57 @@ export async function startGatewayPythonBot(
             } catch (err: any) {
                 botState.status = 'error'
                 botState.lastError = err?.message || String(err)
+                botState.lastErrorAt = Date.now()
                 pushLog(`[Gateway] ERROR: ${botState.lastError}`)
                 return botState
             }
         }
 
-        // ВАРИАНТ 2: Node-Pyodide (бесплатные Node.js хостинги) с реальными пакетами PyPI
+        // ВАРИАНТ 2: Node-Pyodide с реальными пакетами PyPI + WASM-пакетами из lockfile
         try {
             const py = await getGatewayPyodide()
-            py.setStdout({batched: (text: string) => pushLog(text)})
-            py.setStderr({batched: (text: string) => pushLog(text)})
 
             const {pyodidePackages, extraWheels} = await resolvePyodideDeps(
                 bundle.dependencies,
-                Boolean(bundle.vendorZipBase64),
                 bundle.pyodidePackages,
-                pushLog
+                pushLog,
+                {
+                    pyVersion: pyodideVersionTuple,
+                    lockfilePackages: pyodideLockfilePkgs,
+                }
             )
 
             await ensurePyodideNativePackages(py, pyodidePackages, pushLog)
 
+            const stagedArchives = stageArchivesIntoPyodideFs(
+                py,
+                `bot_${runId.slice(0, 8)}`,
+                bundle.vendorZipBase64,
+                extraWheels
+            )
+
             const allFiles = [
-                { path: mainFileName, code: bundle.code || '' },
-                ...(mainFileName !== 'main.py' ? [{ path: 'main.py', code: bundle.code || '' }] : []),
+                {path: mainFileName, code: bundle.code || ''},
+                ...(mainFileName !== 'main.py' ? [{path: 'main.py', code: bundle.code || ''}] : []),
                 ...(bundle.files || []).map(file => ({
                     path: normalizePyFileName(file.path || file.name, file.format || 'py'),
                     code: file.code || '',
                 })),
             ]
 
-            await py.globals.get('_launch_bot_in_pyodide')(
-                key,
-                runId,
-                bundle.enterpriseId,
-                entryFile,
-                JSON.stringify(allFiles),
-                (msg: string) => pushLog(msg),
-                bundle.vendorZipBase64 || '',
-                JSON.stringify(extraWheels)
-            )
+            const launchFn = py.globals.get('_launch_bot_in_pyodide')
+            try {
+                await launchFn(
+                    key,
+                    runId,
+                    bundle.enterpriseId,
+                    entryFile,
+                    JSON.stringify(allFiles),
+                    JSON.stringify(stagedArchives)
+                )
+            } finally {
+                launchFn?.destroy?.()
+            }
 
             botState.status = 'running'
             pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid})`)
@@ -1203,6 +1397,7 @@ export async function startGatewayPythonBot(
         } catch (err: any) {
             botState.status = 'error'
             botState.lastError = err?.message || String(err)
+            botState.lastErrorAt = Date.now()
             pushLog(`ERROR запуска бота на Gateway: ${botState.lastError}`)
             return botState
         }
@@ -1230,15 +1425,23 @@ export async function stopGatewayPythonBot(enterpriseId: string, moduleId: strin
         }
     }
 
+    closeBotWebSockets(key)
+
     if (pyodideInstancePromise) {
         try {
             const py = await pyodideInstancePromise
-            await py.globals.get('_stop_bot_task_async')?.(key)
+            const stopFn = py.globals.get('_stop_bot_task_async')
+            try {
+                await stopFn?.(key)
+            } finally {
+                stopFn?.destroy?.()
+            }
         } catch {
             // ignore
         }
     }
 
+    botLogSinks.delete(key)
     activeBots.delete(key)
     return true
 }
@@ -1249,7 +1452,7 @@ export function getGatewayBotStatus(enterpriseId: string, moduleId: string) {
         return null
     }
     return {
-        running: bot.status === 'running',
+        running: bot.status === 'running' || bot.status === 'starting',
         status: bot.status,
         engine: bot.engine,
         pid: bot.pid,
@@ -1260,6 +1463,18 @@ export function getGatewayBotStatus(enterpriseId: string, moduleId: string) {
         uptimeSeconds: Math.floor((Date.now() - bot.startedAt) / 1000),
         logs: bot.logs.slice(-50),
     }
+}
+
+export function getAllGatewayBotsSummary() {
+    let running = 0
+    let starting = 0
+    let errored = 0
+    for (const bot of activeBots.values()) {
+        if (bot.status === 'running') running++
+        else if (bot.status === 'starting') starting++
+        else if (bot.status === 'error') errored++
+    }
+    return {total: activeBots.size, running, starting, errored}
 }
 
 export async function runPythonScriptOnce(
@@ -1347,38 +1562,54 @@ export async function runPythonScriptOnce(
         }
     }
 
+    const runKey = `once_${bundle.enterpriseId}_${bundle.moduleId}_${Date.now()}`
+    botLogSinks.set(runKey, pushLog)
     try {
         const py = await getGatewayPyodide()
-        const runKey = `once_${bundle.enterpriseId}_${bundle.moduleId}_${Date.now()}`
         const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
         const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
 
         const {pyodidePackages, extraWheels} = await resolvePyodideDeps(
             bundle.dependencies,
-            Boolean(bundle.vendorZipBase64),
             bundle.pyodidePackages,
-            pushLog
+            pushLog,
+            {
+                pyVersion: pyodideVersionTuple,
+                lockfilePackages: pyodideLockfilePkgs,
+            }
         )
         await ensurePyodideNativePackages(py, pyodidePackages, pushLog)
 
+        const stagedArchives = stageArchivesIntoPyodideFs(
+            py,
+            runKey,
+            bundle.vendorZipBase64,
+            extraWheels
+        )
+
         const allFiles = [
-            { path: mainFileName, code: bundle.code || '' },
+            {path: mainFileName, code: bundle.code || ''},
             ...(bundle.files || []).map(file => ({
                 path: normalizePyFileName(file.path || file.name, file.format || 'py'),
                 code: file.code || '',
             })),
         ]
 
-        const raw = await py.globals.get('_run_script_once_in_pyodide')(
-            runKey,
-            bundle.enterpriseId,
-            entryFile,
-            JSON.stringify(allFiles),
-            JSON.stringify(context || {}),
-            pushLog,
-            bundle.vendorZipBase64 || '',
-            JSON.stringify(extraWheels)
-        )
+        const runFn = py.globals.get('_run_script_once_in_pyodide')
+        let raw: any
+        try {
+            raw = await runFn(
+                runKey,
+                bundle.enterpriseId,
+                entryFile,
+                JSON.stringify(allFiles),
+                JSON.stringify(context || {}),
+                JSON.stringify(stagedArchives)
+            )
+        } finally {
+            runFn?.destroy?.()
+        }
+
         const parsed = JSON.parse(String(raw) || '{}')
         return {
             ok: !!parsed.ok,
@@ -1388,21 +1619,27 @@ export async function runPythonScriptOnce(
         }
     } catch (err: any) {
         return {ok: false, result: null, logs, error: err?.message || String(err)}
+    } finally {
+        botLogSinks.delete(runKey)
     }
 }
 
 function computeBundleHash(bundle: GatewayModuleBundle): string {
-    const filesPart = (bundle.files || [])
-        .map(file => `${file.path}:${file.code?.length || 0}:${file.code || ''}`)
+    const filesPart = [...(bundle.files || [])]
+        .sort((a, b) => String(a.path || a.name).localeCompare(String(b.path || b.name)))
+        .map(file => `${file.path || file.name}:${file.code?.length || 0}:${file.code || ''}`)
         .join('|')
     const depsPart = computeDepsHash(bundle.dependencies)
     return `${bundle.code || ''}::${filesPart}::${depsPart}`
 }
 
 export function startBotHotReloadWatcher() {
+    if (hotReloadStarted) return
+    hotReloadStarted = true
+
     setInterval(async () => {
         for (const [key, bot] of activeBots.entries()) {
-            if (bot.manuallyStopped || startingLocks.has(key)) {
+            if (bot.manuallyStopped || bot.status === 'starting' || startingLocks.has(key)) {
                 continue
             }
             try {
@@ -1421,19 +1658,19 @@ export function startBotHotReloadWatcher() {
                 if (freshHash !== prevHash) {
                     bundleFingerprints.set(key, freshHash)
                     console.log(`[Gateway Hot-Reload] Обновление кода/зависимостей для «${fresh.name}»...`)
-                    await startGatewayPythonBot(fresh, bot.slug)
+                    void startGatewayPythonBot(fresh, bot.slug)
                 }
             } catch {
                 // ignore
             }
         }
-    }, 5000)
+    }, 8000)
 }
 
 export async function initGatewayPythonBots() {
     try {
         const endpointsCol = await getEndpoints()
-        const published = await endpointsCol.find({ enabled: true }).toArray()
+        const published = await endpointsCol.find({enabled: true}).toArray()
 
         for (const ep of published) {
             if (!ep.enterpriseId || !ep.moduleId) {
@@ -1458,46 +1695,66 @@ export async function initGatewayPythonBots() {
 }
 
 export async function ensureGatewayBotsAlive(): Promise<{ checked: number; revived: number }> {
-    let checked = 0
-    let revived = 0
-
-    try {
-        const endpointsCol = await getEndpoints()
-        const published = await endpointsCol.find({ enabled: true }).toArray()
-
-        for (const ep of published) {
-            if (!ep.enterpriseId || !ep.moduleId) {
-                continue
-            }
-            const key = botKey(ep.enterpriseId, String(ep.moduleId))
-            const existing = activeBots.get(key)
-
-            if (existing?.manuallyStopped || startingLocks.has(key)) {
-                continue
-            }
-
-            const fresh = await loadModuleBundleFromDb(ep.enterpriseId, String(ep.moduleId))
-            const bundle = mergeBundleWithVendor(fresh, ep.moduleBundle)
-            if (!bundle || bundle.format !== 'py') {
-                continue
-            }
-
-            if (!(ep.isBot || isBotPythonCode(bundle.code, bundle.files))) {
-                continue
-            }
-
-            checked++
-            if (!existing || existing.status !== 'running') {
-                revived++
-                bundleFingerprints.set(key, computeBundleHash(bundle))
-                await startGatewayPythonBot(bundle, ep.slug, ep.file)
-            }
-        }
-    } catch (err) {
-        console.error('[Gateway KeepAlive] Ошибка проверки ботов:', err)
+    if (aliveCheckInFlight) {
+        return aliveCheckInFlight
     }
+    // Троттлинг: не дёргаем MongoDB чаще раза в 60 секунд
+    if (Date.now() - lastAliveCheckAt < 60_000) {
+        return {checked: activeBots.size, revived: 0}
+    }
+    lastAliveCheckAt = Date.now()
 
-    return { checked, revived }
+    aliveCheckInFlight = (async () => {
+        let checked = 0
+        let revived = 0
+
+        try {
+            const endpointsCol = await getEndpoints()
+            const published = await endpointsCol.find({enabled: true}).toArray()
+
+            for (const ep of published) {
+                if (!ep.enterpriseId || !ep.moduleId) {
+                    continue
+                }
+                const key = botKey(ep.enterpriseId, String(ep.moduleId))
+                const existing = activeBots.get(key)
+
+                if (existing?.manuallyStopped || existing?.status === 'starting' || startingLocks.has(key)) {
+                    continue
+                }
+
+                // Cooldown 60s после ошибки старта, чтобы не крутить OOM/краш-цикл
+                if (existing?.status === 'error' && existing.lastErrorAt && Date.now() - existing.lastErrorAt < 60_000) {
+                    continue
+                }
+
+                const fresh = await loadModuleBundleFromDb(ep.enterpriseId, String(ep.moduleId))
+                const bundle = mergeBundleWithVendor(fresh, ep.moduleBundle)
+                if (!bundle || bundle.format !== 'py') {
+                    continue
+                }
+
+                if (!(ep.isBot || isBotPythonCode(bundle.code, bundle.files))) {
+                    continue
+                }
+
+                checked++
+                if (!existing || existing.status !== 'running') {
+                    revived++
+                    bundleFingerprints.set(key, computeBundleHash(bundle))
+                    void startGatewayPythonBot(bundle, ep.slug, ep.file)
+                }
+            }
+        } catch (err) {
+            console.error('[Gateway KeepAlive] Ошибка проверки ботов:', err)
+        }
+
+        return {checked, revived}
+    })().finally(() => {
+        aliveCheckInFlight = null
+    })
+
+    return aliveCheckInFlight
 }
 
 export function startGatewayKeepAlive(publicUrl?: string) {
@@ -1515,6 +1772,7 @@ export function startGatewayKeepAlive(publicUrl?: string) {
             try {
                 const res = await fetch(`${cleanUrl}/health`, {
                     headers: {'User-Agent': 'MoloFlow-KeepAlive/1.0'},
+                    signal: AbortSignal.timeout(10000),
                 })
                 if (!res.ok) {
                     console.warn(`[Gateway KeepAlive] HTTP ${res.status} при пинге ${cleanUrl}/health`)
