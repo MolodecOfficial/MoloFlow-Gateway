@@ -1,0 +1,32 @@
+services:
+  gateway:
+    build: .
+    image: moloflow-gateway:latest
+    container_name: moloflow-gateway
+    env_file: .env
+    environment:
+      GATEWAY_INSTANCE_NAME: ${GATEWAY_INSTANCE_NAME:-vps}
+      GATEWAY_PRIORITY: ${GATEWAY_PRIORITY:-10}
+      GATEWAY_MEMORY_LIMIT_MB: 900
+      GATEWAY_EXIT_ON_MEMORY: "true"
+    ports:
+      - "4000:4000"
+    # Docker сам поднимает контейнер после падения, OOM и перезагрузки сервера
+    restart: unless-stopped
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Перезапускает контейнер, если HEALTHCHECK стал unhealthy (процесс жив, но завис)
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: moloflow-autoheal
+    restart: unless-stopped
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: all
+      AUTOHEAL_INTERVAL: 30
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

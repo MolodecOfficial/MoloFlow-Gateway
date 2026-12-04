@@ -19,6 +19,7 @@ import {
     STDLIB_IGNORED,
     WASM_BRIDGED_PACKAGES,
 } from './pyodideTransport.js'
+import {INSTANCE_ID, isBotLeader} from './leader.js'
 
 // Защита от EACCES на read-only серверных ФС (Vercel / Serverless / контейнеры)
 try {
@@ -61,7 +62,6 @@ export interface ManagedPythonBot {
     manuallyStopped?: boolean
 }
 
-const INSTANCE_ID = `${os.hostname()}_${process.pid}_${crypto.randomUUID().slice(0, 6)}`
 const activeBots = new Map<string, ManagedPythonBot>()
 const startingLocks = new Map<string, Promise<ManagedPythonBot>>()
 const bundleFingerprints = new Map<string, string>()
@@ -129,6 +129,10 @@ async function acquireBotLock(key: string, runId: string): Promise<void> {
 
 async function isBotLockOwner(key: string, runId: string): Promise<boolean> {
     try {
+        // Инстанс потерял лидерство — его копии ботов должны остановиться
+        if (!isBotLeader()) {
+            return false
+        }
         const memBot = activeBots.get(key)
         if (!memBot || memBot.manuallyStopped || memBot.runId !== runId) {
             return false
@@ -1231,6 +1235,25 @@ export async function startGatewayPythonBot(
     entryOverride?: string
 ): Promise<ManagedPythonBot> {
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
+
+    // Ботов запускает только лидер кластера — иначе два инстанса будут поллить один токен (Telegram 409 Conflict)
+    if (!isBotLeader()) {
+        return {
+            key,
+            runId: '',
+            moduleId: bundle.moduleId,
+            enterpriseId: bundle.enterpriseId,
+            slug,
+            name: bundle.name,
+            engine: 'node-pyodide',
+            status: 'stopped',
+            startedAt: Date.now(),
+            lastHeartbeat: Date.now(),
+            logs: [`[Gateway] Инстанс ${INSTANCE_ID} в режиме standby — бот запускается на лидере`],
+            lastError: 'standby',
+        }
+    }
+
     const inFlight = startingLocks.get(key)
     if (inFlight) {
         return inFlight
@@ -1463,9 +1486,30 @@ export async function stopGatewayPythonBot(enterpriseId: string, moduleId: strin
     return true
 }
 
+export async function stopAllGatewayBots(reason = 'shutdown'): Promise<number> {
+    const entries = [...activeBots.values()]
+    for (const bot of entries) {
+        botLogSinks.get(bot.key)?.(`[Gateway] Остановка бота: ${reason}`)
+        try {
+            await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId)
+        } catch {
+            // ignore
+        }
+    }
+    return entries.length
+}
+
 export function getGatewayBotStatus(enterpriseId: string, moduleId: string) {
     const bot = activeBots.get(botKey(enterpriseId, moduleId))
     if (!bot) {
+        if (!isBotLeader()) {
+            return {
+                running: false,
+                status: 'standby',
+                instance: INSTANCE_ID,
+                message: 'Этот инстанс Gateway в резерве, бот работает на лидере кластера',
+            }
+        }
         return null
     }
     return {
@@ -1685,6 +1729,9 @@ export function startBotHotReloadWatcher() {
 }
 
 export async function initGatewayPythonBots() {
+    if (!isBotLeader()) {
+        return
+    }
     try {
         const endpointsCol = await getEndpoints()
         const published = await endpointsCol.find({enabled: true}).toArray()
@@ -1711,11 +1758,14 @@ export async function initGatewayPythonBots() {
     }
 }
 
-export async function ensureGatewayBotsAlive(): Promise<{ checked: number; revived: number }> {
+export async function ensureGatewayBotsAlive(force = false): Promise<{ checked: number; revived: number }> {
+    if (!isBotLeader()) {
+        return {checked: 0, revived: 0}
+    }
     if (aliveCheckInFlight) {
         return aliveCheckInFlight
     }
-    if (Date.now() - lastAliveCheckAt < 60_000) {
+    if (!force && Date.now() - lastAliveCheckAt < 60_000) {
         return {checked: activeBots.size, revived: 0}
     }
     lastAliveCheckAt = Date.now()
@@ -1728,7 +1778,23 @@ export async function ensureGatewayBotsAlive(): Promise<{ checked: number; reviv
             const endpointsCol = await getEndpoints()
             const published = await endpointsCol.find({enabled: true}).toArray()
 
+            // Эндпоинт сняли с публикации через другой инстанс — гасим «осиротевшего» бота
+            const publishedKeys = new Set(
+                published
+                    .filter(ep => ep.enterpriseId && ep.moduleId)
+                    .map(ep => botKey(ep.enterpriseId, String(ep.moduleId)))
+            )
+            for (const bot of [...activeBots.values()]) {
+                if (!publishedKeys.has(bot.key) && !startingLocks.has(bot.key)) {
+                    botLogSinks.get(bot.key)?.('[Gateway] Эндпоинт снят с публикации — остановка бота')
+                    await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId)
+                }
+            }
+
             for (const ep of published) {
+                if (!isBotLeader()) {
+                    break
+                }
                 if (!ep.enterpriseId || !ep.moduleId) {
                     continue
                 }
