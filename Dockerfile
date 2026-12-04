@@ -33,4 +33,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
 
 # tini корректно пробрасывает SIGTERM -> Node успевает отпустить лиз и остановить ботов
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "--max-old-space-size=384", "dist/server.js"]
+CMD ["node", "--expose-gc", "--max-old-space-size=384", "dist/server.js"]

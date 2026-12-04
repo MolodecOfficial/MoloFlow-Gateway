@@ -20,6 +20,7 @@ import {
     WASM_BRIDGED_PACKAGES,
 } from './pyodideTransport.js'
 import {INSTANCE_ID, isBotLeader} from './leader.js'
+import {gwEvent, gwLog} from './logger.js'
 
 // Защита от EACCES на read-only серверных ФС (Vercel / Serverless / контейнеры)
 try {
@@ -50,8 +51,11 @@ export interface ManagedPythonBot {
     enterpriseId: string
     slug: string
     name: string
+    entryOverride?: string
     engine: 'native-python' | 'node-pyodide'
     pid?: number
+    memoryMb?: number
+    restartCount: number
     status: 'starting' | 'running' | 'stopped' | 'error'
     startedAt: number
     lastHeartbeat: number
@@ -64,6 +68,9 @@ export interface ManagedPythonBot {
 
 const activeBots = new Map<string, ManagedPythonBot>()
 const startingLocks = new Map<string, Promise<ManagedPythonBot>>()
+const reviveTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const reviveAttempts = new Map<string, number>()
+const moduleUpdatedAtCache = new Map<string, number>()
 const bundleFingerprints = new Map<string, string>()
 const vendorCacheByBot = new Map<string, {
     depsHash: string
@@ -115,6 +122,9 @@ export function mergeBundleWithVendor(
 }
 
 async function acquireBotLock(key: string, runId: string): Promise<void> {
+    if (!env.GATEWAY_CLUSTER_MODE) {
+        return
+    }
     try {
         const db = await connectDatabase()
         await db.collection('gateway_bot_locks').updateOne(
@@ -129,13 +139,15 @@ async function acquireBotLock(key: string, runId: string): Promise<void> {
 
 async function isBotLockOwner(key: string, runId: string): Promise<boolean> {
     try {
-        // Инстанс потерял лидерство — его копии ботов должны остановиться
         if (!isBotLeader()) {
             return false
         }
         const memBot = activeBots.get(key)
         if (!memBot || memBot.manuallyStopped || memBot.runId !== runId) {
             return false
+        }
+        if (!env.GATEWAY_CLUSTER_MODE) {
+            return true
         }
         const db = await connectDatabase()
         const doc: any = await db.collection('gateway_bot_locks').findOne({_id: key as any})
@@ -480,6 +492,7 @@ db = MoloDB()
 // ---------------------------------------------------------------------------
 const GATEWAY_PYODIDE_BOOTSTRAP = String.raw`
 import asyncio
+import contextvars
 import importlib
 import inspect
 import json
@@ -492,6 +505,8 @@ import time
 import traceback
 import types
 import zipfile
+
+_CURRENT_BOT_KEY = contextvars.ContextVar("_CURRENT_BOT_KEY", default="")
 
 if hasattr(socket, "getaddrinfo"):
     _orig_getaddrinfo = socket.getaddrinfo
@@ -539,11 +554,79 @@ def _emit_log(bot_key, text):
             pass
 
 
+class _ScopedBotStream:
+    def __init__(self, fallback_stream, is_err=False):
+        self._fallback = fallback_stream
+        self._is_err = is_err
+        self._buf = {}
+
+    def write(self, data):
+        if not data:
+            return 0
+        text = str(data)
+        bkey = ""
+        try:
+            bkey = _CURRENT_BOT_KEY.get("")
+        except Exception:
+            pass
+        if not bkey and len(_ACTIVE_RUN_IDS) == 1:
+            bkey = next(iter(_ACTIVE_RUN_IDS.keys()), "")
+        if not bkey:
+            if self._fallback:
+                try:
+                    return self._fallback.write(text)
+                except Exception:
+                    pass
+            return len(text)
+
+        combined = self._buf.get(bkey, "") + text
+        lines = combined.split("\n")
+        self._buf[bkey] = lines.pop()
+        for line in lines:
+            clean = line.rstrip("\r")
+            if clean:
+                prefix = "STDERR: " if self._is_err and not clean.startswith(("ERROR", "Traceback", "  File ")) else ""
+                _emit_log(bkey, prefix + clean)
+        return len(text)
+
+    def flush(self):
+        for bkey, tail in list(self._buf.items()):
+            if tail.strip():
+                _emit_log(bkey, tail.rstrip("\r"))
+            self._buf.pop(bkey, None)
+        if self._fallback:
+            try:
+                self._fallback.flush()
+            except Exception:
+                pass
+
+
+if not isinstance(sys.stdout, _ScopedBotStream):
+    sys.stdout = _ScopedBotStream(sys.stdout, is_err=False)
+if not isinstance(sys.stderr, _ScopedBotStream):
+    sys.stderr = _ScopedBotStream(sys.stderr, is_err=True)
+
+
 class _BotLogHandler(logging.Handler):
     def emit(self, record):
         msg = self.format(record)
-        for key in list(_ACTIVE_RUN_IDS.keys()):
-            _emit_log(key, msg)
+        bkey = ""
+        try:
+            bkey = _CURRENT_BOT_KEY.get("")
+        except Exception:
+            pass
+        if bkey:
+            _emit_log(bkey, msg)
+        elif len(_ACTIVE_RUN_IDS) == 1:
+            _emit_log(next(iter(_ACTIVE_RUN_IDS.keys())), msg)
+
+
+def _get_alive_pyodide_bots():
+    alive = []
+    for k, t in list(_BOT_TASKS.items()):
+        if t is not None and not t.done():
+            alive.append(k)
+    return json.dumps(alive)
 
 
 def _setup_gateway_base(molodb_code, aiohttp_code):
@@ -787,6 +870,7 @@ async def _launch_bot_in_pyodide(
     import moloflow_db
 
     async def _runner():
+        _CURRENT_BOT_KEY.set(bot_key)
         retry_delay = 5
         exit_reason = "finished"
         try:
@@ -810,16 +894,23 @@ async def _launch_bot_in_pyodide(
                     result = entry_fn({}) if len(sig.parameters) > 0 else entry_fn()
                     if inspect.isawaitable(result):
                         await result
-                    break
+
+                    if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                        break
+                    if time.monotonic() - started_ts > 60:
+                        retry_delay = 5
+                    _emit_log(bot_key, f"WARN: Основной цикл бота завершился — автоматический перезапуск через {retry_delay}с...")
+                    await asyncio.sleep(retry_delay)
+                    retry_delay = min(retry_delay * 2, 30)
                 except asyncio.CancelledError:
-                    exit_reason = "lock_lost"
+                    exit_reason = "stopped"
                     break
                 except (SyntaxError, IndentationError, ModuleNotFoundError, ImportError) as err:
                     if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
                         break
                     _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
                     await asyncio.sleep(30)
-                except Exception as err:
+                except BaseException as err:
                     if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
                         break
                     if time.monotonic() - started_ts > 60:
@@ -828,6 +919,11 @@ async def _launch_bot_in_pyodide(
                     await asyncio.sleep(retry_delay)
                     retry_delay = min(retry_delay * 2, 30)
         finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except Exception:
+                pass
             if _ACTIVE_RUN_IDS.get(bot_key) == run_id:
                 _ACTIVE_RUN_IDS.pop(bot_key, None)
             exit_fn = getattr(sys.modules.get("__main__"), "gateway_bot_exited", None)
@@ -837,25 +933,31 @@ async def _launch_bot_in_pyodide(
                 except Exception:
                     pass
 
-    task = asyncio.create_task(_runner())
+    _ctx_tok = _CURRENT_BOT_KEY.set(bot_key)
+    try:
+        task = asyncio.create_task(_runner())
+    finally:
+        _CURRENT_BOT_KEY.reset(_ctx_tok)
     _BOT_TASKS[bot_key] = task
 
-    async def _watchdog():
-        check_fn = getattr(sys.modules.get("__main__"), "gateway_check_lock", None)
-        while _ACTIVE_RUN_IDS.get(bot_key) == run_id and not task.done():
-            await asyncio.sleep(15)
-            if not check_fn:
-                continue
-            try:
-                still_owner = await check_fn(bot_key, run_id)
-                if not still_owner:
-                    _emit_log(bot_key, "Остановка старого экземпляра (активирован новый)")
-                    task.cancel()
-                    break
-            except Exception:
-                pass
+    cluster_mode = bool(getattr(sys.modules.get("__main__"), "gateway_cluster_enabled", False))
+    if cluster_mode:
+        async def _watchdog():
+            check_fn = getattr(sys.modules.get("__main__"), "gateway_check_lock", None)
+            while _ACTIVE_RUN_IDS.get(bot_key) == run_id and not task.done():
+                await asyncio.sleep(30)
+                if not check_fn:
+                    continue
+                try:
+                    still_owner = await check_fn(bot_key, run_id)
+                    if not still_owner:
+                        _emit_log(bot_key, "Остановка старого экземпляра (лидерство передано другому серверу)")
+                        task.cancel()
+                        break
+                except Exception:
+                    pass
 
-    _BOT_WATCHDOGS[bot_key] = asyncio.create_task(_watchdog())
+        _BOT_WATCHDOGS[bot_key] = asyncio.create_task(_watchdog())
     return True
 
 
@@ -867,6 +969,7 @@ async def _run_script_once_in_pyodide(
     context_json,
     wheel_entries_json="[]",
 ):
+    _tok = _CURRENT_BOT_KEY.set(run_key)
     try:
         bot_dir = _prepare_bot_workspace(run_key, enterprise_id, files_json, wheel_entries_json)
         target_path = os.path.join(bot_dir, entry_file)
@@ -897,6 +1000,12 @@ async def _run_script_once_in_pyodide(
     except Exception as err:
         return json.dumps({"ok": False, "error": f"{err}\n{traceback.format_exc()}"}, ensure_ascii=False)
     finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        _CURRENT_BOT_KEY.reset(_tok)
         _cleanup_bot_sys_path(run_key)
         shutil.rmtree(f"/home/pyodide/bots/{run_key}", ignore_errors=True)
 `
@@ -928,12 +1037,27 @@ async function getGatewayPyodide() {
             })
 
             py.globals.set('gateway_bot_exited', (bKey: string, rId: string, reason: string) => {
-                const bot = activeBots.get(String(bKey))
+                const key = String(bKey)
+                const bot = activeBots.get(key)
                 if (bot && bot.runId === String(rId)) {
-                    bot.status = reason === 'lock_lost' ? 'stopped' : 'error'
+                    closeBotWebSockets(key)
+                    if (bot.manuallyStopped || reason === 'stopped') {
+                        bot.status = 'stopped'
+                        return
+                    }
+                    bot.status = 'error'
                     bot.lastError = reason
                     bot.lastErrorAt = Date.now()
-                    closeBotWebSockets(String(bKey))
+                    gwEvent({
+                        level: 'WARN',
+                        scope: `Bot:${bot.slug}`,
+                        event: 'bot_exit',
+                        message: `Задача бота «${bot.name}» в Pyodide завершилась (причина: ${reason}). Планирую автоподъём...`,
+                        alert: reason !== 'no_entry',
+                    })
+                    if (reason !== 'no_entry') {
+                        scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, `выход задачи (${reason})`)
+                    }
                 }
             })
 
@@ -951,8 +1075,12 @@ async function getGatewayPyodide() {
                 }
             })
 
-            attachNodeNetworkBridges(py)
+            attachNodeNetworkBridges(py, (bKey: string) => {
+                const bot = activeBots.get(bKey)
+                if (bot) bot.lastHeartbeat = Date.now()
+            })
 
+            py.globals.set('gateway_cluster_enabled', Boolean(env.GATEWAY_CLUSTER_MODE))
             py.globals.set('gateway_check_lock', async (bKey: string, rId: string) => {
                 return await isBotLockOwner(String(bKey), String(rId))
             })
@@ -1072,8 +1200,11 @@ import asyncio
 import inspect
 import json
 import os
+import socket
 import sys
 import traceback
+
+socket.setdefaulttimeout(90)
 
 work_dir = os.path.abspath(os.path.dirname(__file__))
 if work_dir not in sys.path:
@@ -1227,16 +1358,138 @@ async function installNativeDependencies(
 }
 
 // ---------------------------------------------------------------------------
+// Вспомогательные функции завершения процессов, памяти и автоподъёма ботов
+// ---------------------------------------------------------------------------
+export function readProcessRssMb(pid?: number): number | null {
+    if (!pid || pid <= 0 || process.platform !== 'linux') {
+        return null
+    }
+    try {
+        const status = nodeFs.readFileSync(`/proc/${pid}/status`, 'utf8')
+        const match = status.match(/^VmRSS:\s*(\d+)\s*kB/m)
+        if (match) {
+            return Math.round(Number(match[1]) / 1024)
+        }
+    } catch {
+        // Процесс уже завершился или нет /proc
+    }
+    return null
+}
+
+async function killChildProcessGracefully(child?: ChildProcessWithoutNullStreams, timeoutMs = 3000): Promise<void> {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
+        return
+    }
+    await new Promise<void>((resolve) => {
+        let done = false
+        const finish = () => {
+            if (!done) {
+                done = true
+                clearTimeout(forceTimer)
+                resolve()
+            }
+        }
+        child.once('exit', finish)
+        child.once('close', finish)
+
+        try {
+            child.kill('SIGTERM')
+        } catch {
+            finish()
+            return
+        }
+
+        const forceTimer = setTimeout(() => {
+            try {
+                if (child.exitCode === null && child.signalCode === null) {
+                    child.kill('SIGKILL')
+                }
+            } catch {
+                // ignore
+            }
+            setTimeout(finish, 200).unref()
+        }, timeoutMs)
+        forceTimer.unref()
+    })
+}
+
+function clearReviveTimer(key: string) {
+    const t = reviveTimers.get(key)
+    if (t) {
+        clearTimeout(t)
+        reviveTimers.delete(key)
+    }
+}
+
+function nextBackoffMs(attempt: number): number {
+    const steps = [3_000, 6_000, 15_000, 30_000, 60_000]
+    return steps[Math.min(Math.max(attempt - 1, 0), steps.length - 1)]
+}
+
+function scheduleBotRevive(
+    enterpriseId: string,
+    moduleId: string,
+    slug: string,
+    entryOverride?: string,
+    reason = 'сбой'
+) {
+    const key = botKey(enterpriseId, moduleId)
+    if (reviveTimers.has(key) || !isBotLeader()) {
+        return
+    }
+    const cur = activeBots.get(key)
+    if (cur?.manuallyStopped) {
+        return
+    }
+
+    const attempt = (reviveAttempts.get(key) || 0) + 1
+    reviveAttempts.set(key, attempt)
+    const delayMs = nextBackoffMs(attempt)
+
+    gwLog('WARN', `Bot:${slug}`, `Автоподъём #${attempt} запланирован через ${Math.round(delayMs / 1000)}с (${reason})`)
+
+    const timer = setTimeout(async () => {
+        reviveTimers.delete(key)
+        if (!isBotLeader()) return
+        const latest = activeBots.get(key)
+        if (latest?.manuallyStopped || latest?.status === 'running' || startingLocks.has(key)) {
+            return
+        }
+
+        try {
+            const endpointsCol = await getEndpoints()
+            const ep = await endpointsCol.findOne({enterpriseId, slug, enabled: true})
+                ?? await endpointsCol.findOne({enterpriseId, moduleId, enabled: true})
+            if (!ep) {
+                return
+            }
+            const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
+            const bundle = mergeBundleWithVendor(fresh, ep.moduleBundle)
+            if (!bundle || bundle.format !== 'py') {
+                return
+            }
+            await startGatewayPythonBot(bundle, ep.slug || slug, entryOverride ?? ep.file, {isRevive: true})
+        } catch (err: any) {
+            gwLog('ERROR', `Bot:${slug}`, `Ошибка при автоподъёме: ${err?.message || err}`)
+            scheduleBotRevive(enterpriseId, moduleId, slug, entryOverride, 'повтор после ошибки подъёма')
+        }
+    }, delayMs)
+    timer.unref()
+    reviveTimers.set(key, timer)
+}
+
+// ---------------------------------------------------------------------------
 // Запуск / остановка ботов и одноразовых скриптов
 // ---------------------------------------------------------------------------
 export async function startGatewayPythonBot(
     bundle: GatewayModuleBundle,
     slug: string,
-    entryOverride?: string
+    entryOverride?: string,
+    opts: { isRevive?: boolean } = {}
 ): Promise<ManagedPythonBot> {
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
 
-    // Ботов запускает только лидер кластера — иначе два инстанса будут поллить один токен (Telegram 409 Conflict)
+    // Ботов запускает только лидер — иначе два сервера будут поллить один токен (Telegram 409 Conflict)
     if (!isBotLeader()) {
         return {
             key,
@@ -1246,10 +1499,11 @@ export async function startGatewayPythonBot(
             slug,
             name: bundle.name,
             engine: 'node-pyodide',
+            restartCount: 0,
             status: 'stopped',
             startedAt: Date.now(),
             lastHeartbeat: Date.now(),
-            logs: [`[Gateway] Инстанс ${INSTANCE_ID} в режиме standby — бот запускается на лидере`],
+            logs: [`[Gateway] Инстанс ${INSTANCE_ID} в режиме standby — бот запускается на ведущем сервере`],
             lastError: 'standby',
         }
     }
@@ -1259,8 +1513,12 @@ export async function startGatewayPythonBot(
         return inFlight
     }
 
+    clearReviveTimer(key)
+    const prevRestarts = activeBots.get(key)?.restartCount ?? 0
+    const prevLogs = opts.isRevive ? (activeBots.get(key)?.logs.slice(-150) ?? []) : []
+
     const launchPromise = (async () => {
-        await stopGatewayPythonBot(bundle.enterpriseId, bundle.moduleId)
+        await stopGatewayPythonBot(bundle.enterpriseId, bundle.moduleId, {silent: true})
 
         const runId = crypto.randomUUID()
         await acquireBotLock(key, runId)
@@ -1288,6 +1546,7 @@ export async function startGatewayPythonBot(
         const pyBin = findPythonExecutable()
         const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
         const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
+        const logScope = `Bot:${slug || bundle.name}`
 
         const botState: ManagedPythonBot = {
             key,
@@ -1296,16 +1555,18 @@ export async function startGatewayPythonBot(
             enterpriseId: bundle.enterpriseId,
             slug,
             name: bundle.name,
+            entryOverride,
             engine: pyBin ? 'native-python' : 'node-pyodide',
             pid: Math.floor(4000 + Math.random() * 5000),
+            restartCount: opts.isRevive ? prevRestarts + 1 : prevRestarts,
             status: 'starting',
             startedAt: Date.now(),
             lastHeartbeat: Date.now(),
-            logs: [],
+            logs: [...prevLogs],
             manuallyStopped: false,
         }
 
-        const pushLog = (line: string) => {
+        const pushLog = (line: string, fromStderr = false) => {
             const clean = String(line || '').trimEnd()
             if (!clean) {
                 return
@@ -1315,6 +1576,15 @@ export async function startGatewayPythonBot(
             if (botState.logs.length > 300) {
                 botState.logs.shift()
             }
+
+            const upper = clean.toUpperCase()
+            const level =
+                fromStderr || upper.includes('CRITICAL ERROR') || upper.startsWith('ERROR') || upper.includes('| ERROR |') || upper.startsWith('TRACEBACK')
+                    ? 'ERROR'
+                    : upper.startsWith('WARN') || upper.includes('| WARNING |') || upper.startsWith('STDERR:')
+                        ? 'WARN'
+                        : 'INFO'
+            gwLog(level, logScope, clean)
         }
 
         activeBots.set(key, botState)
@@ -1328,11 +1598,12 @@ export async function startGatewayPythonBot(
                 const dbToken = createInternalDbToken(bundle.enterpriseId, bundle.moduleId)
                 const gatewayApiUrl = `http://127.0.0.1:${env.PORT}`
 
-                const spawnNative = () => {
-                    if (botState.manuallyStopped) {
+                const spawnNative = (isChildRestart = false) => {
+                    if (botState.manuallyStopped || activeBots.get(key) !== botState || !isBotLeader()) {
                         return
                     }
 
+                    const spawnStartedAt = Date.now()
                     const child = spawn(pyBin, ['-u', path.join(workDir, '_molo_runner.py')], {
                         cwd: workDir,
                         env: {
@@ -1351,36 +1622,95 @@ export async function startGatewayPythonBot(
 
                     botState.process = child
                     botState.pid = child.pid
+                    botState.startedAt = spawnStartedAt
+                    botState.lastHeartbeat = spawnStartedAt
                     botState.status = 'running'
-                    pushLog(`[Gateway] Бот «${bundle.name}» запущен (native-python: ${pyBin}, PID: ${child.pid})`)
+                    if (isChildRestart) {
+                        botState.restartCount++
+                    }
 
-                    child.stdout.on('data', chunk => String(chunk).split('\n').forEach(pushLog))
-                    child.stderr.on('data', chunk => String(chunk).split('\n').forEach(pushLog))
-                    child.on('exit', code => {
+                    gwEvent({
+                        level: 'INFO',
+                        scope: logScope,
+                        event: isChildRestart || opts.isRevive ? 'bot_restarted' : 'bot_started',
+                        message: `Бот «${bundle.name}» запущен (native-python, PID: ${child.pid}, перезапусков: ${botState.restartCount})`,
+                        meta: {pid: child.pid, engine: 'native-python', restartCount: botState.restartCount},
+                    })
+
+                    child.stdout.on('data', chunk => String(chunk).split('\n').forEach(l => pushLog(l, false)))
+                    child.stderr.on('data', chunk => String(chunk).split('\n').forEach(l => pushLog(l, true)))
+
+                    let handledExit = false
+                    const handleChildTermination = (code: number | null, signal: NodeJS.Signals | null, errMsg?: string) => {
+                        if (handledExit) return
+                        handledExit = true
+
                         if (botState.manuallyStopped || activeBots.get(key) !== botState) {
                             botState.status = 'stopped'
                             return
                         }
-                        pushLog(`[Gateway] Процесс завершился (код: ${code}). Перезапуск через 5с...`)
-                        setTimeout(async () => {
+
+                        const ranForMs = Date.now() - spawnStartedAt
+                        if (ranForMs > 60_000) {
+                            reviveAttempts.set(key, 0)
+                        }
+                        const attempt = (reviveAttempts.get(key) || 0) + 1
+                        reviveAttempts.set(key, attempt)
+                        const delayMs = nextBackoffMs(attempt)
+
+                        const reasonDesc = errMsg
+                            ? `ошибка запуска: ${errMsg}`
+                            : signal === 'SIGKILL'
+                                ? 'убит системой (SIGKILL — вероятна нехватка памяти OOM)'
+                                : signal
+                                    ? `сигнал ${signal}`
+                                    : `код выхода ${code}`
+
+                        botState.status = 'error'
+                        botState.lastError = reasonDesc
+                        botState.lastErrorAt = Date.now()
+
+                        gwEvent({
+                            level: signal === 'SIGKILL' || (code !== 0 && code !== null) ? 'ERROR' : 'WARN',
+                            scope: logScope,
+                            event: 'bot_crashed',
+                            message: `Процесс бота «${bundle.name}» остановился (${reasonDesc}). Автоподъём #${attempt} через ${Math.round(delayMs / 1000)}с...`,
+                            meta: {code, signal, ranForSec: Math.round(ranForMs / 1000), attempt},
+                            alert: attempt === 1 || attempt % 5 === 0,
+                        })
+
+                        const timer = setTimeout(async () => {
+                            reviveTimers.delete(key)
                             if (
                                 !botState.manuallyStopped &&
                                 activeBots.get(key) === botState &&
                                 await isBotLockOwner(key, runId)
                             ) {
-                                spawnNative()
+                                spawnNative(true)
                             }
-                        }, 5000)
-                    })
+                        }, delayMs)
+                        timer.unref()
+                        reviveTimers.set(key, timer)
+                    }
+
+                    child.on('error', err => handleChildTermination(null, null, err.message))
+                    child.on('exit', (code, signal) => handleChildTermination(code, signal))
                 }
 
-                spawnNative()
+                spawnNative(false)
                 return botState
             } catch (err: any) {
                 botState.status = 'error'
                 botState.lastError = err?.message || String(err)
                 botState.lastErrorAt = Date.now()
-                pushLog(`[Gateway] ERROR: ${botState.lastError}`)
+                gwEvent({
+                    level: 'ERROR',
+                    scope: logScope,
+                    event: 'bot_start_failed',
+                    message: `Ошибка подготовки бота «${bundle.name}»: ${botState.lastError}`,
+                    alert: true,
+                })
+                scheduleBotRevive(bundle.enterpriseId, bundle.moduleId, slug, entryOverride, 'ошибка подготовки')
                 return botState
             }
         }
@@ -1418,27 +1748,49 @@ export async function startGatewayPythonBot(
             ]
 
             const launchFn = py.globals.get('_launch_bot_in_pyodide')
+            let launchedOk = false
             try {
-                await launchFn(
+                launchedOk = Boolean(await launchFn(
                     key,
                     runId,
                     bundle.enterpriseId,
                     entryFile,
                     JSON.stringify(allFiles),
                     JSON.stringify(stagedArchives)
-                )
+                ))
             } finally {
                 launchFn?.destroy?.()
             }
 
+            if (!launchedOk) {
+                botState.status = 'error'
+                botState.lastError = `Входной файл ${entryFile} не найден`
+                botState.lastErrorAt = Date.now()
+                return botState
+            }
+
             botState.status = 'running'
-            pushLog(`Бот «${bundle.name}» запущен в единственном экземпляре (PID: ${botState.pid}, инстанс: ${INSTANCE_ID})`)
+            reviveAttempts.set(key, 0)
+            gwEvent({
+                level: 'INFO',
+                scope: logScope,
+                event: opts.isRevive ? 'bot_restarted' : 'bot_started',
+                message: `Бот «${bundle.name}» запущен (node-pyodide, перезапусков: ${botState.restartCount})`,
+                meta: {engine: 'node-pyodide', restartCount: botState.restartCount},
+            })
             return botState
         } catch (err: any) {
             botState.status = 'error'
             botState.lastError = err?.message || String(err)
             botState.lastErrorAt = Date.now()
-            pushLog(`ERROR запуска бота на Gateway: ${botState.lastError}`)
+            gwEvent({
+                level: 'ERROR',
+                scope: logScope,
+                event: 'bot_start_failed',
+                message: `Ошибка запуска бота «${bundle.name}» в Pyodide: ${botState.lastError}`,
+                alert: true,
+            })
+            scheduleBotRevive(bundle.enterpriseId, bundle.moduleId, slug, entryOverride, 'ошибка старта Pyodide')
             return botState
         }
     })().finally(() => {
@@ -1449,20 +1801,27 @@ export async function startGatewayPythonBot(
     return launchPromise
 }
 
-export async function stopGatewayPythonBot(enterpriseId: string, moduleId: string): Promise<boolean> {
+export async function stopGatewayPythonBot(
+    enterpriseId: string,
+    moduleId: string,
+    opts: { silent?: boolean } = {}
+): Promise<boolean> {
     const key = botKey(enterpriseId, moduleId)
+    clearReviveTimer(key)
     const existing = activeBots.get(key)
 
     if (existing) {
         existing.manuallyStopped = true
         existing.status = 'stopped'
-        if (existing.process && !existing.process.killed) {
-            try {
-                existing.process.kill('SIGTERM')
-            } catch {
-                // ignore
-            }
+        if (!opts.silent) {
+            gwEvent({
+                level: 'INFO',
+                scope: `Bot:${existing.slug}`,
+                event: 'bot_stopped',
+                message: `Бот «${existing.name}» остановлен`,
+            })
         }
+        await killChildProcessGracefully(existing.process)
     }
 
     closeBotWebSockets(key)
@@ -1486,12 +1845,44 @@ export async function stopGatewayPythonBot(enterpriseId: string, moduleId: strin
     return true
 }
 
+export async function restartGatewayPythonBot(
+    enterpriseId: string,
+    moduleId: string,
+    reason = 'плановый перезапуск'
+): Promise<boolean> {
+    const key = botKey(enterpriseId, moduleId)
+    const existing = activeBots.get(key)
+    if (!existing || startingLocks.has(key)) {
+        return false
+    }
+
+    gwEvent({
+        level: 'WARN',
+        scope: `Bot:${existing.slug}`,
+        event: 'bot_restart_triggered',
+        message: `Перезапуск бота «${existing.name}»: ${reason}`,
+        alert: true,
+    })
+
+    const endpointsCol = await getEndpoints()
+    const ep = await endpointsCol.findOne({enterpriseId, slug: existing.slug, enabled: true})
+        ?? await endpointsCol.findOne({enterpriseId, moduleId, enabled: true})
+    const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
+    const bundle = mergeBundleWithVendor(fresh, ep?.moduleBundle)
+    if (!bundle) {
+        return false
+    }
+
+    await startGatewayPythonBot(bundle, existing.slug, existing.entryOverride ?? ep?.file, {isRevive: true})
+    return true
+}
+
 export async function stopAllGatewayBots(reason = 'shutdown'): Promise<number> {
     const entries = [...activeBots.values()]
     for (const bot of entries) {
-        botLogSinks.get(bot.key)?.(`[Gateway] Остановка бота: ${reason}`)
+        gwLog('INFO', `Bot:${bot.slug}`, `Остановка бота (${reason})`)
         try {
-            await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId)
+            await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId, {silent: true})
         } catch {
             // ignore
         }
@@ -1507,7 +1898,7 @@ export function getGatewayBotStatus(enterpriseId: string, moduleId: string) {
                 running: false,
                 status: 'standby',
                 instance: INSTANCE_ID,
-                message: 'Этот инстанс Gateway в резерве, бот работает на лидере кластера',
+                message: 'Этот инстанс Gateway в резерве, бот работает на ведущем сервере',
             }
         }
         return null
@@ -1517,25 +1908,55 @@ export function getGatewayBotStatus(enterpriseId: string, moduleId: string) {
         status: bot.status,
         engine: bot.engine,
         pid: bot.pid,
+        memoryMb: bot.memoryMb ?? null,
+        restartCount: bot.restartCount,
         name: bot.name,
         slug: bot.slug,
         startedAt: bot.startedAt,
         lastHeartbeat: bot.lastHeartbeat,
         uptimeSeconds: Math.floor((Date.now() - bot.startedAt) / 1000),
-        logs: bot.logs.slice(-50),
+        lastError: bot.lastError || null,
+        logs: bot.logs.slice(-60),
     }
+}
+
+export function getAllGatewayBotsDetails(includeLogs = false) {
+    return [...activeBots.values()].map(bot => ({
+        enterpriseId: bot.enterpriseId,
+        moduleId: bot.moduleId,
+        name: bot.name,
+        slug: bot.slug,
+        status: bot.status,
+        engine: bot.engine,
+        pid: bot.pid,
+        memoryMb: bot.memoryMb ?? null,
+        restartCount: bot.restartCount,
+        uptimeSeconds: Math.floor((Date.now() - bot.startedAt) / 1000),
+        lastActivitySecondsAgo: Math.floor((Date.now() - bot.lastHeartbeat) / 1000),
+        lastError: bot.lastError || null,
+        ...(includeLogs ? {logs: bot.logs.slice(-60)} : {}),
+    }))
 }
 
 export function getAllGatewayBotsSummary() {
     let running = 0
     let starting = 0
     let errored = 0
+    let childrenRssMb = 0
     for (const bot of activeBots.values()) {
         if (bot.status === 'running') running++
         else if (bot.status === 'starting') starting++
         else if (bot.status === 'error') errored++
+        if (bot.memoryMb) childrenRssMb += bot.memoryMb
     }
-    return {total: activeBots.size, running, starting, errored}
+    return {
+        total: activeBots.size,
+        running,
+        starting,
+        errored,
+        childrenRssMb,
+        items: getAllGatewayBotsDetails(false),
+    }
 }
 
 export async function runPythonScriptOnce(
@@ -1694,16 +2115,173 @@ function computeBundleHash(bundle: GatewayModuleBundle): string {
     return `${bundle.code || ''}::${filesPart}::${depsPart}`
 }
 
+/**
+ * Быстрая проверка живых ботов В ПАМЯТИ (ноль запросов к БД в штатном режиме!).
+ * Отслеживает тихую смерть процессов/задач Pyodide и перерасход RAM отдельными Python-ботами.
+ */
+export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number; usesPyodide: boolean }> {
+    if (!isBotLeader()) {
+        return {childrenRssMb: 0, usesPyodide: Boolean(pyodideInstancePromise)}
+    }
+
+    let pyodideAliveSet: Set<string> | null = null
+    if (pyodideInstancePromise) {
+        try {
+            const py = await pyodideInstancePromise
+            const fn = py.globals.get('_get_alive_pyodide_bots')
+            try {
+                const raw = fn?.()
+                if (raw) {
+                    pyodideAliveSet = new Set<string>(JSON.parse(String(raw)))
+                }
+            } finally {
+                fn?.destroy?.()
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    let childrenRssMb = 0
+
+    for (const [key, bot] of activeBots.entries()) {
+        if (bot.manuallyStopped || bot.status === 'starting' || startingLocks.has(key)) {
+            continue
+        }
+
+        if (bot.status === 'running' && Date.now() - bot.startedAt > 60_000) {
+            reviveAttempts.set(key, 0)
+        }
+
+        // Если бот застрял в error без запланированного таймера подъёма — планируем подъём
+        if (bot.status === 'error' && !reviveTimers.has(key) && bot.lastError !== 'no_entry') {
+            scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, 'восстановление из статуса error')
+            continue
+        }
+
+        if (bot.engine === 'native-python') {
+            const proc = bot.process
+            if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+                if (bot.status === 'running' && !reviveTimers.has(key)) {
+                    bot.status = 'error'
+                    bot.lastError = 'процесс неожиданно исчез'
+                    bot.lastErrorAt = Date.now()
+                    scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, 'процесс завершился')
+                }
+                continue
+            }
+
+            const rss = readProcessRssMb(bot.pid)
+            if (rss !== null) {
+                bot.memoryMb = rss
+                childrenRssMb += rss
+
+                if (env.BOT_MAX_MEMORY_MB > 0 && rss > env.BOT_MAX_MEMORY_MB) {
+                    gwEvent({
+                        level: 'WARN',
+                        scope: `Bot:${bot.slug}`,
+                        event: 'bot_memory_limit',
+                        message: `Бот «${bot.name}» превысил лимит памяти (${rss} MB > ${env.BOT_MAX_MEMORY_MB} MB) — перезапускаю бота для сброса памяти`,
+                        meta: {rssMb: rss, limitMb: env.BOT_MAX_MEMORY_MB},
+                        alert: true,
+                    })
+                    void restartGatewayPythonBot(bot.enterpriseId, bot.moduleId, `превышение памяти (${rss} MB)`)
+                }
+            }
+        } else if (bot.engine === 'node-pyodide' && bot.status === 'running' && pyodideAliveSet) {
+            if (!pyodideAliveSet.has(key) && !reviveTimers.has(key)) {
+                bot.status = 'error'
+                bot.lastError = 'задача Pyodide завершилась'
+                bot.lastErrorAt = Date.now()
+                gwEvent({
+                    level: 'WARN',
+                    scope: `Bot:${bot.slug}`,
+                    event: 'bot_task_dead',
+                    message: `Обнаружена остановка фоновой задачи бота «${bot.name}» — выполняю автоподъём`,
+                    alert: true,
+                })
+                scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, 'задача Pyodide не активна')
+            }
+        }
+    }
+
+    return {childrenRssMb, usesPyodide: Boolean(pyodideInstancePromise)}
+}
+
+/**
+ * Перезапуск движка Pyodide внутри текущего процесса Node.js (сброс WASM-памяти без падения HTTP-шлюза).
+ */
+export async function recyclePyodideRuntime(reason: string): Promise<void> {
+    if (!pyodideInstancePromise) {
+        return
+    }
+    gwEvent({
+        level: 'WARN',
+        scope: 'Gateway',
+        event: 'pyodide_recycle',
+        message: `Сброс среды Pyodide для освобождения памяти (${reason})...`,
+        alert: true,
+    })
+
+    const pyBots = [...activeBots.values()].filter(b => b.engine === 'node-pyodide' && !b.manuallyStopped)
+    for (const bot of pyBots) {
+        await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId, {silent: true})
+    }
+
+    closeBotWebSockets()
+    pyodideInstancePromise = null
+    loadedPyodidePkgs.clear()
+    pyodideLockfilePkgs.clear()
+    ;(globalThis as any).gc?.()
+
+    await ensureGatewayBotsAlive(true)
+}
+
+export async function restartHeaviestNativeBot(reason: string): Promise<boolean> {
+    let heaviest: ManagedPythonBot | null = null
+    for (const bot of activeBots.values()) {
+        if (bot.engine === 'native-python' && bot.status === 'running' && !bot.manuallyStopped) {
+            const rss = bot.memoryMb ?? readProcessRssMb(bot.pid) ?? 0
+            bot.memoryMb = rss
+            if (!heaviest || rss > (heaviest.memoryMb ?? 0)) {
+                heaviest = bot
+            }
+        }
+    }
+    if (!heaviest) {
+        return false
+    }
+    return await restartGatewayPythonBot(heaviest.enterpriseId, heaviest.moduleId, reason)
+}
+
 export function startBotHotReloadWatcher() {
     if (hotReloadStarted) return
     hotReloadStarted = true
 
     setInterval(async () => {
+        if (!isBotLeader()) return
         for (const [key, bot] of activeBots.entries()) {
             if (bot.manuallyStopped || bot.status === 'starting' || startingLocks.has(key)) {
                 continue
             }
             try {
+                // Сначала проверяем лёгкую метку updatedAt (~50 байт), не выгружая мегабайты кода из БД
+                const tenantDb = await getTenantDb(bot.enterpriseId)
+                const meta: any = await tenantDb.collection('modules').findOne(
+                    {_id: new ObjectId(bot.moduleId), isActive: {$ne: false}},
+                    {projection: {updatedAt: 1}}
+                )
+                if (!meta) continue
+
+                const updatedTs = meta.updatedAt ? new Date(meta.updatedAt).getTime() : 0
+                const prevTs = moduleUpdatedAtCache.get(key)
+                if (prevTs !== undefined && updatedTs > 0 && updatedTs === prevTs) {
+                    continue
+                }
+                if (updatedTs > 0) {
+                    moduleUpdatedAtCache.set(key, updatedTs)
+                }
+
                 const fresh = await loadModuleBundleFromDb(bot.enterpriseId, bot.moduleId)
                 if (!fresh) {
                     continue
@@ -1718,14 +2296,19 @@ export function startBotHotReloadWatcher() {
 
                 if (freshHash !== prevHash) {
                     bundleFingerprints.set(key, freshHash)
-                    console.log(`[Gateway Hot-Reload] Обновление кода/зависимостей для «${fresh.name}»...`)
-                    void startGatewayPythonBot(fresh, bot.slug)
+                    gwEvent({
+                        level: 'INFO',
+                        scope: `Bot:${bot.slug}`,
+                        event: 'bot_hot_reload',
+                        message: `Обнаружено обновление кода/зависимостей модуля «${fresh.name}» — горячий перезапуск...`,
+                    })
+                    void startGatewayPythonBot(fresh, bot.slug, bot.entryOverride)
                 }
             } catch {
                 // ignore
             }
         }
-    }, 8000)
+    }, 20_000).unref()
 }
 
 export async function initGatewayPythonBots() {
@@ -1733,28 +2316,10 @@ export async function initGatewayPythonBots() {
         return
     }
     try {
-        const endpointsCol = await getEndpoints()
-        const published = await endpointsCol.find({enabled: true}).toArray()
-
-        for (const ep of published) {
-            if (!ep.enterpriseId || !ep.moduleId) {
-                continue
-            }
-            const fresh = await loadModuleBundleFromDb(ep.enterpriseId, ep.moduleId)
-            const bundle = mergeBundleWithVendor(fresh, ep.moduleBundle)
-            if (!bundle || bundle.format !== 'py') {
-                continue
-            }
-
-            if (ep.isBot || isBotPythonCode(bundle.code, bundle.files)) {
-                bundleFingerprints.set(botKey(ep.enterpriseId, ep.moduleId), computeBundleHash(bundle))
-                await startGatewayPythonBot(bundle, ep.slug, ep.file)
-            }
-        }
-
+        await ensureGatewayBotsAlive(true)
         startBotHotReloadWatcher()
-    } catch (err) {
-        console.error('[Gateway Python Init Error]:', err)
+    } catch (err: any) {
+        gwLog('ERROR', 'Gateway', `Ошибка первичной инициализации ботов: ${err?.message || err}`)
     }
 }
 
@@ -1776,9 +2341,15 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{ checked: 
 
         try {
             const endpointsCol = await getEndpoints()
-            const published = await endpointsCol.find({enabled: true}).toArray()
+            // Запрашиваем только лёгкие метаданные без тяжёлого moduleBundle (экономия RAM и трафика БД!)
+            const published = await endpointsCol
+                .find(
+                    {enabled: true},
+                    {projection: {enterpriseId: 1, slug: 1, moduleId: 1, file: 1, format: 1, isBot: 1, name: 1}}
+                )
+                .toArray()
 
-            // Эндпоинт сняли с публикации через другой инстанс — гасим «осиротевшего» бота
+            // Эндпоинт сняли с публикации — останавливаем бота
             const publishedKeys = new Set(
                 published
                     .filter(ep => ep.enterpriseId && ep.moduleId)
@@ -1786,8 +2357,13 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{ checked: 
             )
             for (const bot of [...activeBots.values()]) {
                 if (!publishedKeys.has(bot.key) && !startingLocks.has(bot.key)) {
-                    botLogSinks.get(bot.key)?.('[Gateway] Эндпоинт снят с публикации — остановка бота')
-                    await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId)
+                    gwEvent({
+                        level: 'INFO',
+                        scope: `Bot:${bot.slug}`,
+                        event: 'bot_unpublished',
+                        message: `Эндпоинт «${bot.slug}» снят с публикации — остановка бота`,
+                    })
+                    await stopGatewayPythonBot(bot.enterpriseId, bot.moduleId, {silent: true})
                 }
             }
 
@@ -1798,36 +2374,47 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{ checked: 
                 if (!ep.enterpriseId || !ep.moduleId) {
                     continue
                 }
+                if (ep.format && ep.format !== 'py') {
+                    continue
+                }
+
                 const key = botKey(ep.enterpriseId, String(ep.moduleId))
                 const existing = activeBots.get(key)
 
-                if (existing?.manuallyStopped || existing?.status === 'starting' || startingLocks.has(key)) {
+                // Бот уже работает, запускается или ждёт планового автоподъёма — не трогаем и не качаем код из БД!
+                if (existing?.status === 'running') {
+                    checked++
+                    continue
+                }
+                if (
+                    existing?.manuallyStopped ||
+                    existing?.status === 'starting' ||
+                    startingLocks.has(key) ||
+                    reviveTimers.has(key) ||
+                    existing?.lastError === 'no_entry'
+                ) {
                     continue
                 }
 
-                if (existing?.status === 'error' && existing.lastErrorAt && Date.now() - existing.lastErrorAt < 60_000) {
-                    continue
-                }
-
+                // Только для отсутствующего/упавшего бота подгружаем полный бандл и запускаем
+                const fullEp = await endpointsCol.findOne({enterpriseId: ep.enterpriseId, slug: ep.slug, enabled: true})
                 const fresh = await loadModuleBundleFromDb(ep.enterpriseId, String(ep.moduleId))
-                const bundle = mergeBundleWithVendor(fresh, ep.moduleBundle)
+                const bundle = mergeBundleWithVendor(fresh, fullEp?.moduleBundle)
                 if (!bundle || bundle.format !== 'py') {
                     continue
                 }
 
-                if (!(ep.isBot || isBotPythonCode(bundle.code, bundle.files))) {
+                if (!(ep.isBot || fullEp?.isBot || isBotPythonCode(bundle.code, bundle.files))) {
                     continue
                 }
 
                 checked++
-                if (!existing || existing.status !== 'running') {
-                    revived++
-                    bundleFingerprints.set(key, computeBundleHash(bundle))
-                    void startGatewayPythonBot(bundle, ep.slug, ep.file)
-                }
+                revived++
+                bundleFingerprints.set(key, computeBundleHash(bundle))
+                await startGatewayPythonBot(bundle, ep.slug, ep.file, {isRevive: Boolean(existing)})
             }
-        } catch (err) {
-            console.error('[Gateway KeepAlive] Ошибка проверки ботов:', err)
+        } catch (err: any) {
+            gwLog('ERROR', 'Gateway', `Ошибка сверки списка ботов: ${err?.message || err}`)
         }
 
         return {checked, revived}
@@ -1856,11 +2443,11 @@ export function startGatewayKeepAlive(publicUrl?: string) {
                     signal: AbortSignal.timeout(10000),
                 })
                 if (!res.ok) {
-                    console.warn(`[Gateway KeepAlive] HTTP ${res.status} при пинге ${cleanUrl}/health`)
+                    gwLog('WARN', 'Gateway', `Самопинг ${cleanUrl}/health вернул HTTP ${res.status}`)
                 }
             } catch (err: any) {
-                console.warn('[Gateway KeepAlive] Ошибка пинга:', err?.message || err)
+                gwLog('WARN', 'Gateway', `Ошибка самопинга ${cleanUrl}/health: ${err?.message || err}`)
             }
         }
-    }, 4 * 60 * 1000)
+    }, 4 * 60 * 1000).unref()
 }

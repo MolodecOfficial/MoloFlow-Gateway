@@ -4,10 +4,13 @@ import {type GatewayModuleBundle, getEndpoints} from '../database/mongo.js'
 import {hashKey} from '../plugins/auth.js'
 import {env} from '../config/env.js'
 import {
+    ensureGatewayBotsAlive,
+    getAllGatewayBotsDetails,
     getGatewayBotStatus,
     isBotPythonCode,
     loadModuleBundleFromDb,
     mergeBundleWithVendor,
+    restartGatewayPythonBot,
     startGatewayPythonBot,
     stopGatewayPythonBot
 } from '../plugins/pythonManager.js'
@@ -144,6 +147,17 @@ export async function publishRoutes(app: FastifyInstance) {
         return {success: true, unpublished: true}
     })
 
+    app.get('/api/v1/bots', async (request, reply) => {
+        const token = request.headers['x-gateway-publish-key']
+        if (!verifyPublishKey(token)) {
+            return reply.code(401).send({success: false, error: 'Unauthorized'})
+        }
+        return {
+            success: true,
+            bots: getAllGatewayBotsDetails(true),
+        }
+    })
+
     app.post('/api/v1/bots', async (request, reply) => {
         const token = request.headers['x-gateway-publish-key']
         if (!verifyPublishKey(token)) {
@@ -151,11 +165,16 @@ export async function publishRoutes(app: FastifyInstance) {
         }
 
         const body = request.body as {
-            action: 'start' | 'restart' | 'stop' | 'status'
+            action: 'start' | 'restart' | 'stop' | 'status' | 'revive_all'
             enterpriseId: string
             moduleId: string
             slug?: string
             moduleBundle?: GatewayModuleBundle
+        }
+
+        if (body.action === 'revive_all') {
+            const res = await ensureGatewayBotsAlive(true)
+            return {success: true, ...res, bots: getAllGatewayBotsDetails(false)}
         }
 
         if (body.action === 'stop') {
@@ -165,6 +184,14 @@ export async function publishRoutes(app: FastifyInstance) {
 
         if (body.action === 'status') {
             return {success: true, status: getGatewayBotStatus(body.enterpriseId, body.moduleId)}
+        }
+
+        if (body.action === 'restart') {
+            const ok = await restartGatewayPythonBot(body.enterpriseId, body.moduleId, 'ручной перезапуск через API')
+            if (ok) {
+                const st = getGatewayBotStatus(body.enterpriseId, body.moduleId)
+                return {success: true, running: st?.running ?? true, status: st?.status || 'running', pid: st?.pid, logs: st?.logs || []}
+            }
         }
 
         const fresh = await loadModuleBundleFromDb(body.enterpriseId, body.moduleId)

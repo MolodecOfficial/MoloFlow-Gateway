@@ -279,6 +279,21 @@ export async function executeTenantEndpointModule(params: {
         return {executed: false}
     }
 
+    const quickAction = String(context?.query?.action || context?.body?.action || '').toLowerCase()
+    if (!quickAction) {
+        const runningBot = getGatewayBotStatus(enterpriseId, moduleId)
+        if (runningBot?.running) {
+            return {
+                executed: true,
+                status: 200,
+                data: {
+                    type: 'python_bot_daemon',
+                    ...runningBot,
+                }
+            }
+        }
+    }
+
     const tenantDb = await getTenantDb(enterpriseId)
     const moduleDoc: any = await tenantDb.collection('modules').findOne({
         _id: new ObjectId(moduleId),

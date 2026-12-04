@@ -545,10 +545,14 @@ async function resolveWebSocketCtor(): Promise<{ ctor: any; isNodeWs: boolean } 
     return null
 }
 
-export function attachNodeNetworkBridges(py: any) {
+export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: string) => void) {
     py.globals.set('gateway_http_request', async (reqJson: string) => {
+        let timer: ReturnType<typeof setTimeout> | null = null
         try {
             const req = JSON.parse(String(reqJson || '{}'))
+            if (req.botKey && onBotActivity) {
+                onBotActivity(String(req.botKey))
+            }
             const method = String(req.method || 'GET').toUpperCase()
             const url = String(req.url || '')
 
@@ -591,16 +595,23 @@ export function attachNodeNetworkBridges(py: any) {
             }
 
             const timeoutMs = Math.max(5000, Math.min(Number(req.timeoutMs) || 60000, 120000))
+            const controller = new AbortController()
+            timer = setTimeout(() => controller.abort(new Error(`HTTP timeout after ${timeoutMs}ms`)), timeoutMs)
 
             const res = await fetch(url, {
                 method,
                 headers,
                 body: ['GET', 'HEAD'].includes(method) ? undefined : body,
                 redirect: req.allowRedirects === false ? 'manual' : 'follow',
-                signal: AbortSignal.timeout(timeoutMs),
+                signal: controller.signal,
             })
 
             const arrBuf = await res.arrayBuffer()
+            clearTimeout(timer)
+            timer = null
+            if (req.botKey && onBotActivity) {
+                onBotActivity(String(req.botKey))
+            }
             const resHeaders: Record<string, string> = {}
             res.headers.forEach((value, key) => {
                 resHeaders[key] = value
@@ -617,9 +628,11 @@ export function attachNodeNetworkBridges(py: any) {
         } catch (err: any) {
             return JSON.stringify({
                 ok: false,
-                timeout: err?.name === 'TimeoutError' || err?.name === 'AbortError',
+                timeout: err?.name === 'TimeoutError' || err?.name === 'AbortError' || String(err?.message || '').includes('timeout'),
                 error: err?.message || String(err),
             })
+        } finally {
+            if (timer) clearTimeout(timer)
         }
     })
 
@@ -706,6 +719,9 @@ export function attachNodeNetworkBridges(py: any) {
                 }
 
                 const onMessage = async (event: any, isBinaryFlag?: boolean) => {
+                    if (entry.botKey && onBotActivity) {
+                        onBotActivity(entry.botKey)
+                    }
                     try {
                         const data = event?.data !== undefined ? event.data : event
                         if (typeof data === 'string') {
@@ -1662,7 +1678,16 @@ class ClientSession:
         if isinstance(effective_auth, BasicAuth) and "authorization" not in lower_keys:
             merged_headers["Authorization"] = effective_auth.encode()
 
+        curr_bot_key = ""
+        try:
+            ctx_var = getattr(sys.modules.get("__main__"), "_CURRENT_BOT_KEY", None)
+            if ctx_var is not None:
+                curr_bot_key = str(ctx_var.get("") or "")
+        except Exception:
+            pass
+
         payload = {
+            "botKey": curr_bot_key,
             "method": str(method).upper(),
             "url": full_url,
             "headers": merged_headers,
@@ -1781,7 +1806,16 @@ class ClientSession:
                 if val is not None:
                     merged_headers[str(key)] = str(val)
 
+        curr_bot_key = ""
+        try:
+            ctx_var = getattr(sys.modules.get("__main__"), "_CURRENT_BOT_KEY", None)
+            if ctx_var is not None:
+                curr_bot_key = str(ctx_var.get("") or "")
+        except Exception:
+            pass
+
         cfg = {
+            "botKey": curr_bot_key,
             "url": full_url,
             "headers": merged_headers,
             "protocols": list(protocols or []),
