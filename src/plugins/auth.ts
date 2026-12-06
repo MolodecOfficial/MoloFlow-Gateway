@@ -1,7 +1,16 @@
 // src/plugins/auth.ts
 import crypto from 'node:crypto'
 import type {FastifyRequest} from 'fastify'
+import {env} from '../config/env.js'
 import {getEndpoints, getTenantDb} from '../database/mongo.js'
+
+export function verifyPublishKey(token: unknown): boolean {
+    if (typeof token !== 'string') return false
+    const a = Buffer.from(token)
+    const b = Buffer.from(env.GATEWAY_PUBLISH_KEY)
+    if (a.length !== b.length || a.length === 0) return false
+    return crypto.timingSafeEqual(a, b)
+}
 
 export function hashKey(key: string): string {
     return crypto.createHash('sha256')

@@ -41,7 +41,11 @@ function toId(val: any) {
 
 function flattenDirectoryItem(doc: any) {
     if (!doc) return null
-    const attrs = doc.attributes && typeof doc.attributes === 'object' ? doc.attributes : {}
+    const rawAttrs = doc.attributes && typeof doc.attributes === 'object' ? doc.attributes : {}
+    const attrs: Record<string, any> = {}
+    for (const [k, v] of Object.entries(rawAttrs)) {
+        if (k !== 'attributes' && k !== '__v') attrs[k] = v
+    }
     return {
         ...doc,
         ...attrs,
@@ -70,6 +74,34 @@ function inferFieldType(val: any): string {
     if (typeof val === 'number') return 'number'
     if (val && typeof val === 'object') return 'json'
     return 'string'
+}
+
+function escapeRegex(text: string): string {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+async function resolveGatewayDepartmentPair(
+    tenantDb: any,
+    rawDept: any,
+    rawKey?: any
+): Promise<{ name: string; key: string }> {
+    const cleanDept = String(rawDept || '').trim()
+    const cleanKey = String(rawKey || '').trim()
+    const orConds: any[] = []
+    if (cleanKey) {
+        orConds.push({key: new RegExp(`^${escapeRegex(cleanKey)}$`, 'i')})
+    }
+    if (cleanDept) {
+        orConds.push({key: new RegExp(`^${escapeRegex(cleanDept)}$`, 'i')})
+        orConds.push({name: new RegExp(`^${escapeRegex(cleanDept)}$`, 'i')})
+    }
+    if (orConds.length) {
+        const dept: any = await tenantDb.collection('directory_departments').findOne({$or: orConds})
+        if (dept?.name && dept?.key) {
+            return {name: String(dept.name), key: String(dept.key)}
+        }
+    }
+    return {name: cleanDept, key: cleanKey}
 }
 
 async function ensureMoloDatabaseSchema(tenantDb: any, enterpriseId: string, dbName: string, colName: string, sampleDoc?: Record<string, any>) {
@@ -145,14 +177,18 @@ export async function executeGatewayMoloDbOp(
     // 1. База справочников (directories)
     if (dbName === 'directories') {
         const isDefs = cleanCol === 'directory_definitions'
-        const collection = tenantDb.collection(isDefs ? 'directory_definitions' : 'directory_items')
+        const isDepts = cleanCol === 'directory_departments'
+        const isSystemMeta = isDefs || isDepts
+        const collection = tenantDb.collection(
+            isDefs ? 'directory_definitions' : (isDepts ? 'directory_departments' : 'directory_items')
+        )
 
-        const filter: Record<string, any> = isDefs ? {} : {directorySlug: cleanCol}
+        const filter: Record<string, any> = isSystemMeta ? {} : {directorySlug: cleanCol}
         const rawFilter = body?.filter && typeof body.filter === 'object' ? body.filter : {}
 
         for (const [k, v] of Object.entries(rawFilter)) {
             if (k === '_id') filter._id = toId(v)
-            else if (!isDefs && !DIRECTORY_ROOT_KEYS.has(k) && !k.startsWith('attributes.')) {
+            else if (!isSystemMeta && !DIRECTORY_ROOT_KEYS.has(k) && !k.startsWith('attributes.')) {
                 filter[`attributes.${k}`] = v
             } else {
                 filter[k] = v
@@ -171,17 +207,17 @@ export async function executeGatewayMoloDbOp(
             ]
         }
 
-        const sortRaw = String(body?.sort || '-createdAt')
+        const sortRaw = String(body?.sort || (isDepts ? 'name' : '-createdAt'))
         const desc = sortRaw.startsWith('-')
         const sortField = desc ? sortRaw.slice(1) : sortRaw
-        const actualSortKey = !isDefs && !DIRECTORY_ROOT_KEYS.has(sortField)
+        const actualSortKey = !isSystemMeta && !DIRECTORY_ROOT_KEYS.has(sortField)
             ? `attributes.${sortField}`
             : (sortField || 'createdAt')
         const sort: Record<string, 1 | -1> = {[actualSortKey]: desc ? -1 : 1}
 
         if (op === 'find') {
             const docs = await collection.find(filter).sort(sort).skip(skip).limit(limit).toArray()
-            const items = docs.map(d => isDefs ? {...d, _id: String(d._id)} : flattenDirectoryItem(d))
+            const items = docs.map(d => isSystemMeta ? {...d, _id: String(d._id)} : flattenDirectoryItem(d))
             const total = body?.withTotal === false ? undefined : await collection.countDocuments(filter)
             return {success: true, items, total, limit, skip}
         }
@@ -189,14 +225,14 @@ export async function executeGatewayMoloDbOp(
             const doc = await collection.findOne(filter, {sort})
             return {
                 success: true,
-                item: doc ? (isDefs ? {...doc, _id: String(doc._id)} : flattenDirectoryItem(doc)) : null
+                item: doc ? (isSystemMeta ? {...doc, _id: String(doc._id)} : flattenDirectoryItem(doc)) : null
             }
         }
         if (op === 'get') {
             const doc = await collection.findOne({...filter, _id: toId(body?.id)})
             return {
                 success: true,
-                item: doc ? (isDefs ? {...doc, _id: String(doc._id)} : flattenDirectoryItem(doc)) : null
+                item: doc ? (isSystemMeta ? {...doc, _id: String(doc._id)} : flattenDirectoryItem(doc)) : null
             }
         }
         if (op === 'count') {
@@ -205,14 +241,30 @@ export async function executeGatewayMoloDbOp(
         if (op === 'insert') {
             const input = {...(body?.doc || {})}
             delete input._id
-            const attrs: Record<string, any> = input.attributes && typeof input.attributes === 'object' ? {...input.attributes} : {}
+            const rawAttrs = input.attributes && typeof input.attributes === 'object' ? input.attributes : {}
+            const attrs: Record<string, any> = {}
+            for (const [k, v] of Object.entries(rawAttrs)) {
+                if (k !== 'attributes' && k !== '__v') attrs[k] = v
+            }
             for (const [k, v] of Object.entries(input)) {
-                if (!DIRECTORY_ROOT_KEYS.has(k) && k !== 'attributes') {
+                if (!DIRECTORY_ROOT_KEYS.has(k) && k !== 'attributes' && k !== '__v') {
                     attrs[k] = v
                     delete input[k]
                 }
             }
             const now = new Date()
+            if (cleanCol === 'departments' && (attrs.department || input.departmentKey || attrs.departmentKey)) {
+                const pair = await resolveGatewayDepartmentPair(
+                    tenantDb,
+                    attrs.department,
+                    attrs.departmentKey || input.departmentKey
+                )
+                if (pair.name) attrs.department = pair.name
+                if (pair.key) {
+                    input.departmentKey = pair.key
+                    attrs.departmentKey = pair.key
+                }
+            }
             const docToInsert = {
                 _id: new ObjectId(),
                 enterpriseId,
@@ -220,6 +272,7 @@ export async function executeGatewayMoloDbOp(
                 title: input.title || '',
                 code: input.code || '',
                 description: input.description || '',
+                ...(input.departmentKey !== undefined ? {departmentKey: input.departmentKey} : {}),
                 attributes: attrs,
                 createdAt: now,
                 updatedAt: now
@@ -233,11 +286,47 @@ export async function executeGatewayMoloDbOp(
             delete patch._id
             const $set: Record<string, any> = {updatedAt: new Date()}
             for (const [k, v] of Object.entries(patch)) {
-                if (DIRECTORY_ROOT_KEYS.has(k)) $set[k] = v
-                else $set[`attributes.${k}`] = v
+                if (k === '__v') continue
+                if (isSystemMeta || DIRECTORY_ROOT_KEYS.has(k)) {
+                    $set[k] = v
+                } else if (k === 'attributes' && v && typeof v === 'object' && !Array.isArray(v)) {
+                    for (const [ak, av] of Object.entries(v)) {
+                        if (ak === 'attributes' || ak === '__v') continue
+                        $set[`attributes.${ak}`] = av
+                    }
+                } else {
+                    $set[`attributes.${k}`] = v
+                }
             }
-            const res = await collection.findOneAndUpdate(targetFilter, {$set}, {returnDocument: 'after'})
-            return {success: true, matched: res ? 1 : 0, modified: res ? 1 : 0, item: flattenDirectoryItem(res)}
+            if (cleanCol === 'departments') {
+                const nextDept = $set['attributes.department'] ?? patch.department ?? patch.attributes?.department
+                const nextKey = $set['attributes.departmentKey'] ?? $set['departmentKey'] ?? patch.departmentKey ?? patch.attributes?.departmentKey
+                if (nextDept !== undefined || nextKey !== undefined) {
+                    if (!nextDept && !nextKey) {
+                        $set['departmentKey'] = ''
+                        $set['attributes.departmentKey'] = ''
+                        if (nextDept !== undefined) $set['attributes.department'] = ''
+                    } else {
+                        const pair = await resolveGatewayDepartmentPair(tenantDb, nextDept, nextKey)
+                        if (pair.name) $set['attributes.department'] = pair.name
+                        if (pair.key) {
+                            $set['departmentKey'] = pair.key
+                            $set['attributes.departmentKey'] = pair.key
+                        }
+                    }
+                }
+            }
+            const updateDoc: Record<string, any> = {$set}
+            if (!isSystemMeta) {
+                updateDoc.$unset = {'attributes.attributes': '', 'attributes.__v': ''}
+            }
+            const res = await collection.findOneAndUpdate(targetFilter, updateDoc, {returnDocument: 'after'})
+            return {
+                success: true,
+                matched: res ? 1 : 0,
+                modified: res ? 1 : 0,
+                item: isSystemMeta ? (res ? {...res, _id: String(res._id)} : null) : flattenDirectoryItem(res)
+            }
         }
         if (op === 'delete') {
             const targetFilter = body?.id ? {...filter, _id: toId(body.id)} : filter
@@ -246,7 +335,43 @@ export async function executeGatewayMoloDbOp(
         }
     }
 
-    // 2. Пользовательские базы MoloDB (molo_records), например bot_db
+    // 2. Пространство файлов (db('workspace')) — только чтение
+    if (dbName === 'workspace' && ['workspace_documents', 'workspace_folders', 'workspace_versions'].includes(cleanCol)) {
+        const collection = tenantDb.collection(cleanCol)
+        const filter: Record<string, any> = {...(body?.filter || {})}
+        if (filter._id) filter._id = toId(filter._id)
+        if (op === 'find') {
+            const docs = await collection.find(filter).skip(skip).limit(limit).toArray()
+            return {success: true, items: docs.map(d => ({...d, _id: String(d._id)})), limit, skip}
+        }
+        if (op === 'findOne' || op === 'get') {
+            const doc = await collection.findOne(op === 'get' ? {_id: toId(body?.id)} : filter)
+            return {success: true, item: doc ? {...doc, _id: String(doc._id)} : null}
+        }
+        if (op === 'count') {
+            return {success: true, count: await collection.countDocuments(filter)}
+        }
+    }
+
+    // 3. Системная коллекция модулей (db('company').modules) — только чтение
+    if (dbName === 'company' && cleanCol === 'modules') {
+        const collection = tenantDb.collection('modules')
+        const filter: Record<string, any> = {...(body?.filter || {})}
+        if (filter._id) filter._id = toId(filter._id)
+        if (op === 'find') {
+            const docs = await collection.find(filter).skip(skip).limit(limit).toArray()
+            return {success: true, items: docs.map(d => ({...d, _id: String(d._id)})), limit, skip}
+        }
+        if (op === 'findOne' || op === 'get') {
+            const doc = await collection.findOne(op === 'get' ? {_id: toId(body?.id)} : filter)
+            return {success: true, item: doc ? {...doc, _id: String(doc._id)} : null}
+        }
+        if (op === 'count') {
+            return {success: true, count: await collection.countDocuments(filter)}
+        }
+    }
+
+    // 4. Пользовательские базы MoloDB (molo_records), например bot_db
     const recordsCol = tenantDb.collection('molo_records')
     const baseFilter: Record<string, any> = {enterpriseId, db: dbName, col: cleanCol}
     const rawFilter = body?.filter && typeof body.filter === 'object' ? body.filter : {}

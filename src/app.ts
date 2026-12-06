@@ -1,20 +1,12 @@
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
-import {timingSafeEqual} from 'node:crypto'
-import {env} from './config/env.js'
 import {publishRoutes} from './routes/publish.js'
 import {publicRoutes} from './routes/public.js'
 import {molodbRoutes} from './routes/molodb.js'
+import {verifyPublishKey} from './plugins/auth.js'
 import {gwLog} from './plugins/logger.js'
 import {ensureGatewayBotsAlive, getAllGatewayBotsSummary} from './plugins/pythonManager.js'
 import {getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
-
-function hasPublishKey(token: unknown): boolean {
-    if (typeof token !== 'string') return false
-    const a = Buffer.from(token)
-    const b = Buffer.from(env.GATEWAY_PUBLISH_KEY)
-    return a.length === b.length && a.length > 0 && timingSafeEqual(a, b)
-}
 
 export async function createApp() {
     const app = Fastify({
@@ -63,7 +55,7 @@ export async function createApp() {
     // Полная диагностика: логи каждого бота, память, события перезапусков (по ключу публикации)
     const handleDiagnostics = async (request: any, reply: any) => {
         const key = request.headers['x-gateway-publish-key'] || request.query?.key
-        if (!hasPublishKey(key)) {
+        if (!verifyPublishKey(key)) {
             return reply.code(401).send({success: false, error: 'Unauthorized'})
         }
         return {success: true, ...(await getDiagnosticsReport())}

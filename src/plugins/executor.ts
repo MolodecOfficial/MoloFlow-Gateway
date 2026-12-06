@@ -1,7 +1,8 @@
 // src/plugins/executor.ts
 import vm from 'node:vm'
-import {type Db, ObjectId} from 'mongodb'
+import {ObjectId} from 'mongodb'
 import {getTenantDb} from '../database/mongo.js'
+import {executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {
     getGatewayBotStatus,
     isBotPythonCode,
@@ -12,241 +13,22 @@ import {
     stopGatewayPythonBot
 } from './pythonManager.js'
 
-const DIRECTORY_ROOT_KEYS = new Set([
-    '_id', 'id', 'title', 'code', 'description',
-    'parentId', 'directorySlug', 'enterpriseId',
-    'createdAt', 'updatedAt', 'departmentKey'
-])
-
-function flattenDirectoryItem(doc: any) {
-    if (!doc) return null
-    const attrs = doc.attributes && typeof doc.attributes === 'object' ? doc.attributes : {}
-    return {
-        ...doc,
-        ...attrs,
-        _id: String(doc._id),
-        title: doc.title || '',
-        code: doc.code || '',
-        description: doc.description || '',
-        createdAt: doc.createdAt,
-        updatedAt: doc.updatedAt
-    }
-}
-
-function flattenMoloRecord(doc: any) {
-    if (!doc) return null
-    return {
-        _id: String(doc._id),
-        ...(doc.data || {}),
-        createdAt: doc.createdAt,
-        updatedAt: doc.updatedAt
-    }
-}
-
-function toId(val: any) {
-    if (typeof val === 'string' && /^[a-f0-9]{24}$/i.test(val)) {
-        return new ObjectId(val)
-    }
-    return val
-}
-
-function createGatewayDbClient(tenantDb: Db, enterpriseId: string) {
+function createGatewayDbClient(enterpriseId: string) {
     const buildCollectionApi = (dbName: string, colName: string) => {
-        const cleanCol = colName.replace(/^dir_/, '')
-
-        const runOp = async (op: string, params: any = {}) => {
-            const limit = Math.min(Math.max(Number(params.limit) || 50, 1), 10000)
-            const skip = Math.max(Number(params.skip) || 0, 0)
-
-            // 1. Справочники предприятия (db('directories').departments и т.д.)
-            if (dbName === 'directories') {
-                const isDefs = cleanCol === 'directory_definitions'
-                const collection = tenantDb.collection(isDefs ? 'directory_definitions' : 'directory_items')
-
-                const filter: Record<string, any> = isDefs ? {} : {directorySlug: cleanCol}
-                const rawFilter = params.filter && typeof params.filter === 'object' ? params.filter : {}
-
-                for (const [k, v] of Object.entries(rawFilter)) {
-                    if (k === '_id') filter._id = toId(v)
-                    else if (!isDefs && !DIRECTORY_ROOT_KEYS.has(k) && !k.startsWith('attributes.')) {
-                        filter[`attributes.${k}`] = v
-                    } else {
-                        filter[k] = v
-                    }
-                }
-
-                if (params.search && typeof params.search === 'string' && params.search.trim()) {
-                    const rx = {$regex: params.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i'}
-                    filter.$or = [
-                        {title: rx},
-                        {code: rx},
-                        {description: rx},
-                        {'attributes.phone': rx},
-                        {'attributes.role': rx},
-                        {'attributes.department': rx}
-                    ]
-                }
-
-                const sortRaw = String(params.sort || '-createdAt')
-                const desc = sortRaw.startsWith('-')
-                const sortField = desc ? sortRaw.slice(1) : sortRaw
-                const actualSortKey = !isDefs && !DIRECTORY_ROOT_KEYS.has(sortField)
-                    ? `attributes.${sortField}`
-                    : (sortField || 'createdAt')
-                const sort: Record<string, 1 | -1> = {[actualSortKey]: desc ? -1 : 1}
-
-                if (op === 'find') {
-                    const docs = await collection.find(filter).sort(sort).skip(skip).limit(limit).toArray()
-                    const items = docs.map(d => isDefs ? {...d, _id: String(d._id)} : flattenDirectoryItem(d))
-                    const total = params.withTotal === false ? undefined : await collection.countDocuments(filter)
-                    return {items, total, limit, skip}
-                }
-                if (op === 'findOne') {
-                    const doc = await collection.findOne(filter, {sort})
-                    return {item: doc ? (isDefs ? {...doc, _id: String(doc._id)} : flattenDirectoryItem(doc)) : null}
-                }
-                if (op === 'get') {
-                    const doc = await collection.findOne({...filter, _id: toId(params.id)})
-                    return {item: doc ? (isDefs ? {...doc, _id: String(doc._id)} : flattenDirectoryItem(doc)) : null}
-                }
-                if (op === 'count') {
-                    return {count: await collection.countDocuments(filter)}
-                }
-                if (op === 'insert') {
-                    const input = {...(params.doc || {})}
-                    delete input._id
-                    const attrs: Record<string, any> = input.attributes && typeof input.attributes === 'object' ? {...input.attributes} : {}
-                    for (const [k, v] of Object.entries(input)) {
-                        if (!DIRECTORY_ROOT_KEYS.has(k) && k !== 'attributes') {
-                            attrs[k] = v
-                            delete input[k]
-                        }
-                    }
-                    const now = new Date()
-                    const docToInsert = {
-                        _id: new ObjectId(),
-                        enterpriseId,
-                        directorySlug: cleanCol,
-                        title: input.title || '',
-                        code: input.code || '',
-                        description: input.description || '',
-                        attributes: attrs,
-                        createdAt: now,
-                        updatedAt: now
-                    }
-                    await collection.insertOne(docToInsert)
-                    return {item: flattenDirectoryItem(docToInsert)}
-                }
-            }
-
-            // 2. Пространство файлов (db('workspace'))
-            if (dbName === 'workspace' && ['workspace_documents', 'workspace_folders', 'workspace_versions'].includes(cleanCol)) {
-                const collection = tenantDb.collection(cleanCol)
-                const filter: Record<string, any> = {...(params.filter || {})}
-                if (filter._id) filter._id = toId(filter._id)
-
-                if (op === 'find') {
-                    const docs = await collection.find(filter).skip(skip).limit(limit).toArray()
-                    return {items: docs.map(d => ({...d, _id: String(d._id)})), limit, skip}
-                }
-                if (op === 'findOne') {
-                    const doc = await collection.findOne(filter)
-                    return {item: doc ? {...doc, _id: String(doc._id)} : null}
-                }
-                if (op === 'get') {
-                    const doc = await collection.findOne({_id: toId(params.id)})
-                    return {item: doc ? {...doc, _id: String(doc._id)} : null}
-                }
-                if (op === 'count') {
-                    return {count: await collection.countDocuments(filter)}
-                }
-            }
-
-            // 3. Системная коллекция модулей (db('company').modules)
-            if (dbName === 'company' && cleanCol === 'modules') {
-                const collection = tenantDb.collection('modules')
-                const filter: Record<string, any> = {...(params.filter || {})}
-                if (filter._id) filter._id = toId(filter._id)
-
-                if (op === 'find') {
-                    const docs = await collection.find(filter).skip(skip).limit(limit).toArray()
-                    return {items: docs.map(d => ({...d, _id: String(d._id)})), limit, skip}
-                }
-                if (op === 'findOne' || op === 'get') {
-                    const q = op === 'get' ? {_id: toId(params.id)} : filter
-                    const doc = await collection.findOne(q)
-                    return {item: doc ? {...doc, _id: String(doc._id)} : null}
-                }
-                if (op === 'count') {
-                    return {count: await collection.countDocuments(filter)}
-                }
-            }
-
-            // 4. Пользовательские таблицы MoloDB (molo_records)
-            const recordsCol = tenantDb.collection('molo_records')
-            const baseFilter: Record<string, any> = {enterpriseId, db: dbName, col: cleanCol}
-            const rawFilter = params.filter && typeof params.filter === 'object' ? params.filter : {}
-
-            for (const [k, v] of Object.entries(rawFilter)) {
-                if (k === '_id') baseFilter._id = toId(v)
-                else if (k === 'createdAt' || k === 'updatedAt') baseFilter[k] = v
-                else baseFilter[`data.${k}`] = v
-            }
-
-            const sortRaw = String(params.sort || '-createdAt')
-            const desc = sortRaw.startsWith('-')
-            const sortField = desc ? sortRaw.slice(1) : sortRaw
-            const sortKey = ['_id', 'createdAt', 'updatedAt'].includes(sortField) ? sortField : `data.${sortField}`
-            const sort: Record<string, 1 | -1> = {[sortKey]: desc ? -1 : 1}
-
-            if (op === 'find') {
-                const docs = await recordsCol.find(baseFilter).sort(sort).skip(skip).limit(limit).toArray()
-                const total = params.withTotal === false ? undefined : await recordsCol.countDocuments(baseFilter)
-                return {items: docs.map(flattenMoloRecord), total, limit, skip}
-            }
-            if (op === 'findOne') {
-                const doc = await recordsCol.findOne(baseFilter, {sort})
-                return {item: flattenMoloRecord(doc)}
-            }
-            if (op === 'get') {
-                const doc = await recordsCol.findOne({...baseFilter, _id: toId(params.id)})
-                return {item: flattenMoloRecord(doc)}
-            }
-            if (op === 'count') {
-                return {count: await recordsCol.countDocuments(baseFilter)}
-            }
-            if (op === 'insert') {
-                const now = new Date()
-                const doc = {
-                    _id: new ObjectId(),
-                    enterpriseId,
-                    db: dbName,
-                    col: cleanCol,
-                    data: params.doc || {},
-                    createdAt: now,
-                    updatedAt: now
-                }
-                await recordsCol.insertOne(doc)
-                return {item: flattenMoloRecord(doc)}
-            }
-
-            return {items: []}
-        }
-
         const target = (t: any) => (typeof t === 'string' ? {id: t} : {filter: t ?? {}})
+        const call = (op: string, params: Record<string, any> = {}) =>
+            executeGatewayMoloDbOp(enterpriseId, dbName, colName, {op, ...params})
 
         return {
-            find: async (filter: any = {}, o: any = {}) => (await runOp('find', {
-                filter, ...o,
-                withTotal: false
-            })).items,
-            page: async (filter: any = {}, o: any = {}) => await runOp('find', {filter, ...o}),
-            findOne: async (filter: any = {}, o: any = {}) => (await runOp('findOne', {filter, ...o})).item,
-            get: async (id: string) => (await runOp('get', {id})).item,
-            count: async (filter: any = {}) => (await runOp('count', {filter})).count,
-            insert: async (doc: any) => (await runOp('insert', {doc})).item,
-            update: async (t: any, patch: any = {}, o: any = {}) => await runOp('update', {...target(t), patch, ...o}),
-            delete: async (t: any, o: any = {}) => await runOp('delete', {...target(t), ...o})
+            find: async (filter: any = {}, o: any = {}) => (await call('find', {filter, ...o, withTotal: false})).items,
+            page: async (filter: any = {}, o: any = {}) => await call('find', {filter, ...o}),
+            findOne: async (filter: any = {}, o: any = {}) => (await call('findOne', {filter, ...o})).item,
+            get: async (id: string) => (await call('get', {id})).item,
+            count: async (filter: any = {}) => (await call('count', {filter})).count,
+            insert: async (doc: any) => (await call('insert', {doc})).item,
+            insertMany: async (docs: any[]) => (await call('insertMany', {docs})).items,
+            update: async (t: any, patch: any = {}, o: any = {}) => await call('update', {...target(t), patch, ...o}),
+            delete: async (t: any, o: any = {}) => await call('delete', {...target(t), ...o})
         }
     }
 
@@ -353,7 +135,6 @@ export async function executeTenantEndpointModule(params: {
             }
         }
 
-        // Обычный запрос-ответный Python-скрипт
         const pyRes = await runPythonScriptOnce(bundle, context, file)
         if (!pyRes.ok) {
             return {
@@ -391,19 +172,10 @@ export async function executeTenantEndpointModule(params: {
     }
 
     const code = stripExportsAndImports(rawCode)
-    const db = createGatewayDbClient(tenantDb, enterpriseId)
+    const db = createGatewayDbClient(enterpriseId)
     const useMoloDb = (name: string) => db(name)
-    const noopLogger = () => ({
-        addLog: () => {
-        }, info: () => {
-        }, success: () => {
-        },
-        warn: () => {
-        }, warning: () => {
-        }, error: () => {
-        }, debug: () => {
-        }
-    })
+    const noop = () => {}
+    const noopLogger = () => ({addLog: noop, info: noop, success: noop, warn: noop, warning: noop, error: noop, debug: noop})
 
     const exportsObj: Record<string, any> = {}
     const wrappedCode = `
@@ -426,17 +198,8 @@ export async function executeTenantEndpointModule(params: {
         context,
         console,
         noopLogger,
-        () => ({
-            openWindow: () => {
-            }
-        }),
-        () => ({
-            info: () => {
-            }, success: () => {
-            }, warning: () => {
-            }, error: () => {
-            }
-        }),
+        () => ({openWindow: noop}),
+        () => ({info: noop, success: noop, warning: noop, error: noop}),
         fetch,
         Buffer,
         setTimeout,

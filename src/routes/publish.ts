@@ -1,8 +1,6 @@
 import type {FastifyInstance} from 'fastify'
-import {timingSafeEqual} from 'node:crypto'
 import {type GatewayModuleBundle, getEndpoints} from '../database/mongo.js'
-import {hashKey} from '../plugins/auth.js'
-import {env} from '../config/env.js'
+import {hashKey, verifyPublishKey} from '../plugins/auth.js'
 import {
     ensureGatewayBotsAlive,
     getAllGatewayBotsDetails,
@@ -14,14 +12,6 @@ import {
     startGatewayPythonBot,
     stopGatewayPythonBot
 } from '../plugins/pythonManager.js'
-
-function verifyPublishKey(token: unknown): boolean {
-    if (typeof token !== 'string') return false
-    const a = Buffer.from(token)
-    const b = Buffer.from(env.GATEWAY_PUBLISH_KEY)
-    if (a.length !== b.length || a.length === 0) return false
-    return timingSafeEqual(a, b)
-}
 
 async function startBotWithQuickWait(bundle: GatewayModuleBundle, slug: string, file?: string) {
     const startPromise = startGatewayPythonBot(bundle, slug, file)
