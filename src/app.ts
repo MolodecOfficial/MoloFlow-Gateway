@@ -9,7 +9,7 @@ import {ensureGatewayJsBotsAlive} from './plugins/jsBotManager.js'
 import {ensureGatewayBotsAlive} from './plugins/pythonManager.js'
 import {getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
 
-export async function createApp() {
+export async function createApp(options: { allowBotRuntime?: boolean } = {}) {
     const app = Fastify({
         logger: false,
         bodyLimit: 10 * 1024 * 1024,
@@ -35,13 +35,15 @@ export async function createApp() {
     })
 
     await app.register(molodbRoutes)
-    await app.register(publishRoutes)
+    await publishRoutes(app, {allowBotRuntime: options.allowBotRuntime !== false})
     await app.register(publicRoutes)
 
     // Публичный пинг для cron-job.org / UptimeRobot: будит хостинг и в фоне сверяет, что все боты живы
     app.get('/health', async () => {
-        void ensureGatewayBotsAlive()
-        void ensureGatewayJsBotsAlive()
+        if (options.allowBotRuntime !== false) {
+            void ensureGatewayBotsAlive()
+            void ensureGatewayJsBotsAlive()
+        }
         const sup = getSupervisorInfo()
         return {
             success: true,

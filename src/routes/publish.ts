@@ -38,7 +38,8 @@ async function startBotWithQuickWait(bundle: GatewayModuleBundle, slug: string, 
         : getGatewayBotStatus(bundle.enterpriseId, bundle.moduleId)
 }
 
-export async function publishRoutes(app: FastifyInstance) {
+export async function publishRoutes(app: FastifyInstance, options: { allowBotRuntime?: boolean } = {}) {
+    const allowBotRuntime = options.allowBotRuntime !== false
     app.post('/api/v1/publish', async (request, reply) => {
         const token = request.headers['x-gateway-publish-key']
         if (!verifyPublishKey(token)) {
@@ -113,7 +114,7 @@ export async function publishRoutes(app: FastifyInstance) {
         )
 
         let botStatus = null
-        if ((format === 'py' || format === 'js' || format === 'ts') && isBot && bundle) {
+        if (allowBotRuntime && (format === 'py' || format === 'js' || format === 'ts') && isBot && bundle) {
             const st = await startBotWithQuickWait(bundle, body.slug, body.file)
             botStatus = {status: st?.status || 'starting', pid: st?.pid}
         }
@@ -179,6 +180,13 @@ export async function publishRoutes(app: FastifyInstance) {
             moduleId: string
             slug?: string
             moduleBundle?: GatewayModuleBundle
+        }
+
+        if (!allowBotRuntime && body.action !== 'status') {
+            return reply.code(503).send({
+                success: false,
+                error: 'Bot runtime is disabled in serverless mode. Run bots on the persistent Gateway server.',
+            })
         }
 
         if (body.action === 'revive_all') {

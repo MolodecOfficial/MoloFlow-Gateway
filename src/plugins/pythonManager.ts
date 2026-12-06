@@ -496,9 +496,20 @@ export async function startGatewayPythonBot(
         }
     }
 
+    const currentBot = activeBots.get(key)
+    const incomingFingerprint = computeBundleHash(bundle)
+    if (
+        currentBot?.status === 'running' &&
+        currentBot.entryOverride === entryOverride &&
+        bundleFingerprints.get(key) === incomingFingerprint
+    ) {
+        return currentBot
+    }
+
     const inFlight = startingLocks.get(key)
     if (inFlight) {
-        pendingStarts.set(key, {bundle, slug, entryOverride})
+        // Не ставим повторный запуск в очередь для повторной публикации того же модуля:
+        // это создавало лишние stop/start циклы и могло кратковременно дублировать polling.
         return inFlight
     }
 

@@ -351,6 +351,36 @@ export async function startGatewayJsBot(
     opts?: { isRevive?: boolean }
 ): Promise<ManagedJsBot> {
     const key = botKey(bundle.enterpriseId, bundle.moduleId)
+    if (!isBotLeader()) {
+        return {
+            key,
+            enterpriseId: bundle.enterpriseId,
+            moduleId: bundle.moduleId,
+            name: bundle.name,
+            slug,
+            engine: 'node-worker-thread',
+            status: 'stopped',
+            pid: 0,
+            startedAt: Date.now(),
+            lastHeartbeat: Date.now(),
+            restartCount: 0,
+            logs: [`[Gateway] Инстанс не является лидером — JS-бот запускается только на ведущем сервере`],
+            manuallyStopped: false,
+            entryOverride,
+            lastError: 'standby',
+        }
+    }
+
+    const currentBot = activeJsBots.get(key)
+    const incomingFingerprint = computeJsBundleHash(bundle)
+    if (
+        currentBot?.status === 'running' &&
+        currentBot.entryOverride === entryOverride &&
+        bundleFingerprints.get(key) === incomingFingerprint
+    ) {
+        return currentBot
+    }
+
     const lock = startingLocks.get(key)
     if (lock) return lock
 
