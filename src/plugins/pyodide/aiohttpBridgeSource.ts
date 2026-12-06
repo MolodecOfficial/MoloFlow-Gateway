@@ -447,6 +447,31 @@ def _to_url_obj(raw_url: str):
         return raw_url
 
 
+def _resolve_active_context():
+    """Возвращает (bot_key, run_id) текущей задачи и кидает CancelledError, если задача устарела."""
+    curr_bot_key = ""
+    curr_run_id = ""
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None:
+        ctx_var = getattr(main_mod, "_CURRENT_BOT_KEY", None)
+        run_var = getattr(main_mod, "_CURRENT_RUN_ID", None)
+        active_runs = getattr(main_mod, "_ACTIVE_RUN_IDS", None)
+        if ctx_var is not None:
+            try:
+                curr_bot_key = str(ctx_var.get("") or "")
+            except Exception:
+                curr_bot_key = ""
+        if run_var is not None:
+            try:
+                curr_run_id = str(run_var.get("") or "")
+            except Exception:
+                curr_run_id = ""
+        if curr_bot_key and curr_run_id and isinstance(active_runs, dict):
+            if active_runs.get(curr_bot_key) != curr_run_id:
+                raise asyncio.CancelledError("Stale bot instance")
+    return curr_bot_key, curr_run_id
+
+
 class ClientResponse:
     def __init__(self, method, url, status, reason, headers, body_bytes):
         self.method = method
@@ -536,10 +561,12 @@ class ClientWebSocketResponse:
         return self._exception
 
     async def send_str(self, data, compress=None):
+        _resolve_active_context()
         send_fn = getattr(sys.modules["__main__"], "gateway_ws_send")
         await send_fn(self._ws_id, "text", str(data))
 
     async def send_bytes(self, data, compress=None):
+        _resolve_active_context()
         send_fn = getattr(sys.modules["__main__"], "gateway_ws_send")
         encoded = base64.b64encode(bytes(data)).decode("ascii")
         await send_fn(self._ws_id, "binary", encoded)
@@ -554,6 +581,7 @@ class ClientWebSocketResponse:
         pass
 
     async def receive(self, timeout=None):
+        _resolve_active_context()
         recv_fn = getattr(sys.modules["__main__"], "gateway_ws_recv")
         timeout_ms = 0
         if timeout is not None:
@@ -565,6 +593,7 @@ class ClientWebSocketResponse:
                 timeout_ms = 0
 
         raw = await recv_fn(self._ws_id, timeout_ms)
+        _resolve_active_context()
         event = json.loads(str(raw) or "{}")
         event_type = event.get("type")
 
@@ -795,6 +824,8 @@ class ClientSession:
         raise_for_status=None,
         **kwargs,
     ):
+        curr_bot_key, curr_run_id = _resolve_active_context()
+
         base_joined = urljoin(self._base_url, str(url)) if self._base_url else str(url)
         full_url = _append_params(base_joined, params)
 
@@ -809,16 +840,9 @@ class ClientSession:
         if isinstance(effective_auth, BasicAuth) and "authorization" not in lower_keys:
             merged_headers["Authorization"] = effective_auth.encode()
 
-        curr_bot_key = ""
-        try:
-            ctx_var = getattr(sys.modules.get("__main__"), "_CURRENT_BOT_KEY", None)
-            if ctx_var is not None:
-                curr_bot_key = str(ctx_var.get("") or "")
-        except Exception:
-            pass
-
         payload = {
             "botKey": curr_bot_key,
+            "runId": curr_run_id,
             "method": str(method).upper(),
             "url": full_url,
             "headers": merged_headers,
@@ -870,7 +894,11 @@ class ClientSession:
         raw_res = await http_fn(json_dumps_safe(payload))
         res_data = json_loads_safe(str(raw_res) or "{}")
 
+        _resolve_active_context()
+
         if not res_data.get("ok"):
+            if res_data.get("stale"):
+                raise asyncio.CancelledError("Bot instance stopped")
             if res_data.get("timeout"):
                 raise ServerTimeoutError(res_data.get("error") or "Timeout")
             raise ClientConnectorError(full_url, OSError(res_data.get("error") or "Network error"))
@@ -926,6 +954,8 @@ class ClientSession:
         return self.request("OPTIONS", url, **kwargs)
 
     async def _do_ws(self, url, *, headers=None, protocols=(), params=None, **kwargs):
+        curr_bot_key, curr_run_id = _resolve_active_context()
+
         base_joined = urljoin(self._base_url, str(url)) if self._base_url else str(url)
         full_url = _append_params(base_joined, params)
         ws_fn = getattr(sys.modules["__main__"], "gateway_ws_connect")
@@ -936,23 +966,21 @@ class ClientSession:
                 if val is not None:
                     merged_headers[str(key)] = str(val)
 
-        curr_bot_key = ""
-        try:
-            ctx_var = getattr(sys.modules.get("__main__"), "_CURRENT_BOT_KEY", None)
-            if ctx_var is not None:
-                curr_bot_key = str(ctx_var.get("") or "")
-        except Exception:
-            pass
-
         cfg = {
             "botKey": curr_bot_key,
+            "runId": curr_run_id,
             "url": full_url,
             "headers": merged_headers,
             "protocols": list(protocols or []),
         }
         raw = await ws_fn(json_dumps_safe(cfg))
         res = json_loads_safe(str(raw) or "{}")
+
+        _resolve_active_context()
+
         if not res.get("ok"):
+            if res.get("stale"):
+                raise asyncio.CancelledError("Bot instance stopped")
             raise ClientConnectorError(full_url, OSError(res.get("error") or "WS connect failed"))
 
         ws_cls = self._ws_response_class or ClientWebSocketResponse

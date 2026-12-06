@@ -10,6 +10,52 @@ interface ManagedWs {
 }
 
 const activeWsMap = new Map<string, ManagedWs>()
+const activeHttpControllers = new Map<string, Set<AbortController>>()
+
+function registerHttpController(botKey: string, controller: AbortController) {
+    if (!botKey) return
+    let set = activeHttpControllers.get(botKey)
+    if (!set) {
+        set = new Set()
+        activeHttpControllers.set(botKey, set)
+    }
+    set.add(controller)
+}
+
+function unregisterHttpController(botKey: string, controller: AbortController) {
+    if (!botKey) return
+    const set = activeHttpControllers.get(botKey)
+    if (!set) return
+    set.delete(controller)
+    if (set.size === 0) activeHttpControllers.delete(botKey)
+}
+
+export function abortBotHttpRequests(botKey?: string) {
+    if (botKey) {
+        const set = activeHttpControllers.get(botKey)
+        if (!set) return
+        for (const controller of [...set]) {
+            try {
+                controller.abort(new Error('Bot stopped'))
+            } catch {
+                // ignore
+            }
+        }
+        activeHttpControllers.delete(botKey)
+        return
+    }
+
+    for (const [key, set] of [...activeHttpControllers.entries()]) {
+        for (const controller of [...set]) {
+            try {
+                controller.abort(new Error('Gateway stopped'))
+            } catch {
+                // ignore
+            }
+        }
+        activeHttpControllers.delete(key)
+    }
+}
 
 function pushWsEvent(entry: ManagedWs, event: any) {
     const waiter = entry.waiters.shift()
@@ -60,13 +106,30 @@ async function resolveWebSocketCtor(): Promise<{ ctor: any; isNodeWs: boolean } 
 /**
  * Подключает Node.js сетевые мосты (fetch + WebSocket) к экземпляру Pyodide.
  */
-export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: string) => void) {
+export function attachNodeNetworkBridges(
+    py: any,
+    onBotActivity?: (botKey: string) => void,
+    isRunActive?: (botKey: string, runId: string) => boolean
+) {
     py.globals.set('gateway_http_request', async (reqJson: string) => {
         let timer: ReturnType<typeof setTimeout> | null = null
+        let botKey = ''
+        let controller: AbortController | null = null
         try {
             const req = JSON.parse(String(reqJson || '{}'))
-            if (req.botKey && onBotActivity) {
-                onBotActivity(String(req.botKey))
+            botKey = String(req.botKey || '')
+            const runId = String(req.runId || '')
+
+            if (botKey && runId && isRunActive && !isRunActive(botKey, runId)) {
+                return JSON.stringify({
+                    ok: false,
+                    stale: true,
+                    error: 'Bot instance was stopped or replaced',
+                })
+            }
+
+            if (botKey && onBotActivity) {
+                onBotActivity(botKey)
             }
             const method = String(req.method || 'GET').toUpperCase()
             const url = String(req.url || '')
@@ -110,8 +173,9 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
             }
 
             const timeoutMs = Math.max(5000, Math.min(Number(req.timeoutMs) || 60000, 120000))
-            const controller = new AbortController()
-            timer = setTimeout(() => controller.abort(new Error(`HTTP timeout after ${timeoutMs}ms`)), timeoutMs)
+            controller = new AbortController()
+            registerHttpController(botKey, controller)
+            timer = setTimeout(() => controller?.abort(new Error(`HTTP timeout after ${timeoutMs}ms`)), timeoutMs)
 
             const res = await fetch(url, {
                 method,
@@ -124,8 +188,17 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
             const arrBuf = await res.arrayBuffer()
             clearTimeout(timer)
             timer = null
-            if (req.botKey && onBotActivity) {
-                onBotActivity(String(req.botKey))
+
+            if (botKey && runId && isRunActive && !isRunActive(botKey, runId)) {
+                return JSON.stringify({
+                    ok: false,
+                    stale: true,
+                    error: 'Bot instance was stopped during request',
+                })
+            }
+
+            if (botKey && onBotActivity) {
+                onBotActivity(botKey)
             }
             const resHeaders: Record<string, string> = {}
             res.headers.forEach((value, key) => {
@@ -141,13 +214,22 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
                 bodyBase64: Buffer.from(arrBuf).toString('base64'),
             })
         } catch (err: any) {
+            const reasonMsg = String(controller?.signal?.reason?.message || err?.message || err || '')
+            if (reasonMsg.includes('Bot stopped') || reasonMsg.includes('Gateway stopped')) {
+                return JSON.stringify({
+                    ok: false,
+                    stale: true,
+                    error: reasonMsg,
+                })
+            }
             return JSON.stringify({
                 ok: false,
-                timeout: err?.name === 'TimeoutError' || err?.name === 'AbortError' || String(err?.message || '').includes('timeout'),
+                timeout: err?.name === 'TimeoutError' || err?.name === 'AbortError' || reasonMsg.includes('timeout'),
                 error: err?.message || String(err),
             })
         } finally {
             if (timer) clearTimeout(timer)
+            if (controller) unregisterHttpController(botKey, controller)
         }
     })
 
@@ -171,6 +253,12 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
 
     py.globals.set('gateway_ws_connect', async (cfgJson: string) => {
         const cfg = JSON.parse(String(cfgJson || '{}'))
+        const bKey = String(cfg.botKey || '')
+        const rId = String(cfg.runId || '')
+        if (bKey && rId && isRunActive && !isRunActive(bKey, rId)) {
+            return JSON.stringify({ok: false, stale: true, error: 'Bot instance stopped'})
+        }
+
         const resolved = await resolveWebSocketCtor()
         if (!resolved) {
             return JSON.stringify({ok: false, error: 'WebSocket недоступен'})
@@ -222,21 +310,17 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
 
                 const entry: ManagedWs = {
                     socket,
-                    botKey: String(cfg.botKey || ''),
+                    botKey: bKey,
                     queue: [],
                     waiters: [],
                     closed: false,
                 }
                 activeWsMap.set(wsId, entry)
 
-                const onOpen = () => {
-                    finish({ok: true, wsId})
-                }
+                const onOpen = () => finish({ok: true, wsId})
 
                 const onMessage = async (event: any, isBinaryFlag?: boolean) => {
-                    if (entry.botKey && onBotActivity) {
-                        onBotActivity(entry.botKey)
-                    }
+                    if (entry.botKey && onBotActivity) onBotActivity(entry.botKey)
                     try {
                         const data = event?.data !== undefined ? event.data : event
                         if (typeof data === 'string') {
@@ -313,15 +397,10 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
 
     py.globals.set('gateway_ws_send', async (wsId: string, kind: string, payload: string) => {
         const entry = activeWsMap.get(String(wsId))
-        if (!entry || entry.closed) {
-            return
-        }
+        if (!entry || entry.closed) return
         try {
-            if (kind === 'binary') {
-                entry.socket.send(Buffer.from(String(payload), 'base64'))
-            } else {
-                entry.socket.send(String(payload))
-            }
+            if (kind === 'binary') entry.socket.send(Buffer.from(String(payload), 'base64'))
+            else entry.socket.send(String(payload))
         } catch (err: any) {
             entry.closed = true
             activeWsMap.delete(String(wsId))
@@ -331,15 +410,9 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
 
     py.globals.set('gateway_ws_recv', async (wsId: string, timeoutMs?: number) => {
         const entry = activeWsMap.get(String(wsId))
-        if (!entry) {
-            return JSON.stringify({type: 'close', closeCode: 1000, reason: ''})
-        }
-        if (entry.queue.length > 0) {
-            return JSON.stringify(entry.queue.shift())
-        }
-        if (entry.closed) {
-            return JSON.stringify({type: 'close', closeCode: 1000, reason: ''})
-        }
+        if (!entry) return JSON.stringify({type: 'close', closeCode: 1000, reason: ''})
+        if (entry.queue.length > 0) return JSON.stringify(entry.queue.shift())
+        if (entry.closed) return JSON.stringify({type: 'close', closeCode: 1000, reason: ''})
 
         const ms = Number(timeoutMs) || 0
         const event = await new Promise<any>((resolve) => {
@@ -362,9 +435,7 @@ export function attachNodeNetworkBridges(py: any, onBotActivity?: (botKey: strin
 
     py.globals.set('gateway_ws_close', async (wsId: string, code: number) => {
         const entry = activeWsMap.get(String(wsId))
-        if (!entry) {
-            return
-        }
+        if (!entry) return
         entry.closed = true
         activeWsMap.delete(String(wsId))
         while (entry.waiters.length > 0) {

@@ -1,6 +1,4 @@
 // src/plugins/python/pyodideBootstrap.ts
-// Pyodide Bootstrap: изоляция ботов по контексту, aiohttp WASM-мост,
-// асинхронный KeepAliveHandler шим для discord.py (без потоков в WASM) и сборка мусора.
 export const GATEWAY_PYODIDE_BOOTSTRAP = String.raw`
 import asyncio
 import contextvars
@@ -20,6 +18,7 @@ import types
 import zipfile
 
 _CURRENT_BOT_KEY = contextvars.ContextVar("_CURRENT_BOT_KEY", default="")
+_CURRENT_RUN_ID = contextvars.ContextVar("_CURRENT_RUN_ID", default="")
 
 if hasattr(socket, "getaddrinfo"):
     _orig_getaddrinfo = socket.getaddrinfo
@@ -51,8 +50,6 @@ except Exception:
     _ssl_mod.create_default_context = lambda *args, **kwargs: _WasmSSLContext()
     sys.modules["ssl"] = _ssl_mod
 
-# Discord KeepAliveHandler shim: в Pyodide WASM нет OS-потоков (can't start new thread).
-# Перехватываем попытку запуска KeepAlive-потока discord.py и переводим heartbeat в asyncio.Task.
 _orig_thread_start = threading.Thread.start
 
 
@@ -65,28 +62,33 @@ def _start_async_keepalive_task(handler_obj):
             return False
 
     bkey = ""
+    rid = ""
     try:
         bkey = _CURRENT_BOT_KEY.get("")
+        rid = _CURRENT_RUN_ID.get("")
     except Exception:
         pass
-    if not bkey and len(_ACTIVE_RUN_IDS) == 1:
-        bkey = next(iter(_ACTIVE_RUN_IDS.keys()), "")
 
     stop_ev = getattr(handler_obj, "_stop_ev", None)
 
     async def _keepalive_loop():
         if bkey:
             _CURRENT_BOT_KEY.set(bkey)
+        if rid:
+            _CURRENT_RUN_ID.set(rid)
         interval = float(getattr(handler_obj, "interval", 41.25) or 41.25)
         hb_timeout = float(getattr(handler_obj, "heartbeat_timeout", 60.0) or 60.0)
         ws = getattr(handler_obj, "ws", None)
         try:
             while not (stop_ev and stop_ev.is_set()):
+                if bkey and rid and _ACTIVE_RUN_IDS.get(bkey) != rid:
+                    break
                 if ws is None:
                     break
-                # Ждём интервал, но прерываемся сразу при _stop_ev.set()
                 elapsed = 0.0
                 while elapsed < interval and not (stop_ev and stop_ev.is_set()):
+                    if bkey and rid and _ACTIVE_RUN_IDS.get(bkey) != rid:
+                        return
                     step = min(1.0, interval - elapsed)
                     await asyncio.sleep(step)
                     elapsed += step
@@ -371,8 +373,16 @@ def _setup_gateway_base(molodb_code, aiohttp_code):
     aiohttp_dir = os.path.join(GATEWAY_SITE_DIR, "aiohttp")
     os.makedirs(aiohttp_dir, exist_ok=True)
 
+    dotenv_shim = (
+        "def load_dotenv(*args, **kwargs):\n"
+        "    return True\n"
+        "def dotenv_values(*args, **kwargs):\n"
+        "    return {}\n"
+    )
+
     files_to_write = {
         os.path.join(GATEWAY_SITE_DIR, "moloflow_db.py"): molodb_code,
+        os.path.join(GATEWAY_SITE_DIR, "dotenv.py"): dotenv_shim,
         os.path.join(aiohttp_dir, "__init__.py"): aiohttp_code,
         os.path.join(aiohttp_dir, "hdrs.py"): (
             "from aiohttp import USER_AGENT\n"
@@ -465,20 +475,46 @@ def _cleanup_bot_sys_path(bot_key):
 
 
 async def _stop_bot_task_async(bot_key):
+    # 1. Мгновенно инвалидируем run_id — любой HTTP/WS-вызов старой копии сразу получит CancelledError
     _ACTIVE_RUN_IDS.pop(bot_key, None)
 
+    to_cancel = set()
     for task_map in (_BOT_WATCHDOGS, _BOT_TASKS):
         task = task_map.pop(bot_key, None)
         if task and not task.done():
-            task.cancel()
+            to_cancel.add(task)
+
+    # 2. Находим и отменяем ВСЕ дочерние asyncio-задачи этого бота (aiogram polling, discord heartbeat и т.д.)
+    try:
+        me = asyncio.current_task()
+        for t in list(asyncio.all_tasks()):
+            if t is me or t.done():
+                continue
             try:
-                await task
-            except BaseException:
+                t_ctx = t.get_context()
+                if t_ctx.get(_CURRENT_BOT_KEY, "") == bot_key:
+                    to_cancel.add(t)
+            except Exception:
                 pass
+    except Exception:
+        pass
+
+    for t in to_cancel:
+        try:
+            t.cancel()
+        except Exception:
+            pass
+
+    if to_cancel:
+        try:
+            await asyncio.wait(to_cancel, timeout=2.5)
+        except BaseException:
+            pass
 
     _BOT_ENTERPRISES.pop(bot_key, None)
     _BOT_ENVS.pop(bot_key, None)
     _cleanup_bot_sys_path(bot_key)
+    gc.collect()
     return True
 
 
@@ -531,7 +567,6 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
         elif os.path.isfile(fp):
             os.unlink(fp)
 
-    local_modules = set()
     written_files = []
     extra_sub_dirs = []
 
@@ -545,10 +580,8 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
         with open(dest_path, "w", encoding="utf-8") as fh:
             fh.write(file_item.get("code") or "")
         written_files.append(rel_path)
-        if rel_path.endswith(".py"):
-            local_modules.add(os.path.splitext(os.path.basename(rel_path))[0])
-            if parent_dir != bot_dir and parent_dir not in extra_sub_dirs:
-                extra_sub_dirs.append(parent_dir)
+        if rel_path.endswith(".py") and parent_dir != bot_dir and parent_dir not in extra_sub_dirs:
+            extra_sub_dirs.append(parent_dir)
 
     _emit_log(bot_key, f"Файлы модуля ({len(written_files)}): {', '.join(sorted(written_files))}")
 
@@ -570,10 +603,8 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
         ):
             del sys.modules[mod_name]
 
-    import importlib
     importlib.invalidate_caches()
 
-    # Загружаем .env файлы модуля в изолированный словарь _BOT_ENVS[bot_key]
     _BOT_ENVS[bot_key] = {}
     _env_candidates = []
     for _rf in sorted(written_files):
@@ -610,8 +641,7 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
 
     _BOT_ENTERPRISES[bot_key] = str(enterprise_id or "")
     import moloflow_db
-    if not moloflow_db.db.enterprise:
-        moloflow_db.db.configure(enterprise_id)
+    moloflow_db.db.configure(enterprise_id)
     return bot_dir
 
 
@@ -648,6 +678,7 @@ async def _launch_bot_in_pyodide(
 
     async def _runner():
         _CURRENT_BOT_KEY.set(bot_key)
+        _CURRENT_RUN_ID.set(run_id)
         retry_delay = 5
         exit_reason = "finished"
         try:
@@ -673,6 +704,7 @@ async def _launch_bot_in_pyodide(
                         await result
 
                     if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                        exit_reason = "stopped"
                         break
                     if time.monotonic() - started_ts > 60:
                         retry_delay = 5
@@ -682,13 +714,19 @@ async def _launch_bot_in_pyodide(
                 except asyncio.CancelledError:
                     exit_reason = "stopped"
                     break
+                except SystemExit as err:
+                    _emit_log(bot_key, f"ERROR: Бот завершился через SystemExit: {err}")
+                    exit_reason = "system_exit"
+                    return
                 except (SyntaxError, IndentationError, ModuleNotFoundError, ImportError) as err:
                     if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                        exit_reason = "stopped"
                         break
                     _emit_log(bot_key, f"ERROR: {err}\n{traceback.format_exc()}")
                     await asyncio.sleep(30)
                 except BaseException as err:
                     if _ACTIVE_RUN_IDS.get(bot_key) != run_id:
+                        exit_reason = "stopped"
                         break
                     if time.monotonic() - started_ts > 60:
                         retry_delay = 5
@@ -711,10 +749,12 @@ async def _launch_bot_in_pyodide(
                     pass
 
     _ctx_tok = _CURRENT_BOT_KEY.set(bot_key)
+    _run_tok = _CURRENT_RUN_ID.set(run_id)
     try:
         task = asyncio.create_task(_runner())
     finally:
         _CURRENT_BOT_KEY.reset(_ctx_tok)
+        _CURRENT_RUN_ID.reset(_run_tok)
     _BOT_TASKS[bot_key] = task
 
     cluster_mode = bool(getattr(sys.modules.get("__main__"), "gateway_cluster_enabled", False))
@@ -729,7 +769,7 @@ async def _launch_bot_in_pyodide(
                     still_owner = await check_fn(bot_key, run_id)
                     if not still_owner:
                         _emit_log(bot_key, "Остановка старого экземпляра (лидерство передано другому серверу)")
-                        task.cancel()
+                        await _stop_bot_task_async(bot_key)
                         break
                 except Exception:
                     pass
@@ -746,7 +786,9 @@ async def _run_script_once_in_pyodide(
     context_json,
     wheel_entries_json="[]",
 ):
+    _ACTIVE_RUN_IDS[run_key] = run_key
     _tok = _CURRENT_BOT_KEY.set(run_key)
+    _rtok = _CURRENT_RUN_ID.set(run_key)
     try:
         bot_dir = _prepare_bot_workspace(run_key, enterprise_id, files_json, wheel_entries_json)
         target_path = os.path.join(bot_dir, entry_file)
@@ -782,7 +824,11 @@ async def _run_script_once_in_pyodide(
             sys.stderr.flush()
         except Exception:
             pass
+        _ACTIVE_RUN_IDS.pop(run_key, None)
+        _BOT_ENTERPRISES.pop(run_key, None)
+        _BOT_ENVS.pop(run_key, None)
         _CURRENT_BOT_KEY.reset(_tok)
+        _CURRENT_RUN_ID.reset(_rtok)
         _cleanup_bot_sys_path(run_key)
         shutil.rmtree(f"/home/pyodide/bots/{run_key}", ignore_errors=True)
 `

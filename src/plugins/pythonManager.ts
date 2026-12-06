@@ -10,6 +10,7 @@ import {env} from '../config/env.js'
 import {connectDatabase, type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
 import {createInternalDbToken, executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {
+    abortBotHttpRequests,
     AIOHTTP_WASM_TRANSPORT_PY,
     attachNodeNetworkBridges,
     clearPyodideResolverCaches,
@@ -60,6 +61,7 @@ export interface ManagedPythonBot {
 
 const activeBots = new Map<string, ManagedPythonBot>()
 const startingLocks = new Map<string, Promise<ManagedPythonBot>>()
+const pendingStarts = new Map<string, { bundle: GatewayModuleBundle; slug: string; entryOverride?: string }>()
 const reviveTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const reviveAttempts = new Map<string, number>()
 const moduleUpdatedAtCache = new Map<string, number>()
@@ -130,6 +132,11 @@ export async function loadModuleBundleFromDb(
     const deps = mod.dependencies instanceof Map
         ? Object.fromEntries(mod.dependencies)
         : (mod.dependencies && typeof mod.dependencies === 'object' ? mod.dependencies : {})
+
+    if (mod.updatedAt) {
+        const ts = new Date(mod.updatedAt).getTime()
+        if (ts > 0) moduleUpdatedAtCache.set(botKey(enterpriseId, moduleId), ts)
+    }
 
     return {
         moduleId: String(mod._id),
@@ -217,6 +224,7 @@ async function getGatewayPyodide() {
                 const bot = activeBots.get(key)
                 if (!bot || bot.runId !== String(rId)) return
 
+                abortBotHttpRequests(key)
                 closeBotWebSockets(key)
                 if (bot.manuallyStopped || reason === 'stopped') {
                     bot.status = 'stopped'
@@ -225,14 +233,17 @@ async function getGatewayPyodide() {
                 bot.status = 'error'
                 bot.lastError = reason
                 bot.lastErrorAt = Date.now()
+                const fatalNonRetryable = reason === 'no_entry' || reason === 'system_exit'
                 gwEvent({
-                    level: 'WARN',
+                    level: fatalNonRetryable ? 'ERROR' : 'WARN',
                     scope: `Bot:${bot.slug}`,
                     event: 'bot_exit',
-                    message: `Задача бота «${bot.name}» в Pyodide завершилась (причина: ${reason}). Планирую автоподъём...`,
-                    alert: reason !== 'no_entry',
+                    message: fatalNonRetryable
+                        ? `Бот «${bot.name}» остановлен (${reason}). Исправьте код/.env и пересохраните модуль.`
+                        : `Задача бота «${bot.name}» в Pyodide завершилась (причина: ${reason}). Планирую автоподъём...`,
+                    alert: !fatalNonRetryable,
                 })
-                if (reason !== 'no_entry') {
+                if (!fatalNonRetryable) {
                     scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, `выход задачи (${reason})`)
                 }
             })
@@ -251,10 +262,18 @@ async function getGatewayPyodide() {
                 }
             })
 
-            attachNodeNetworkBridges(py, (bKey: string) => {
-                const bot = activeBots.get(bKey)
-                if (bot) bot.lastHeartbeat = Date.now()
-            })
+            attachNodeNetworkBridges(
+                py,
+                (bKey: string) => {
+                    const bot = activeBots.get(bKey)
+                    if (bot) bot.lastHeartbeat = Date.now()
+                },
+                (bKey: string, rId: string) => {
+                    if (bKey.startsWith('once_')) return true
+                    const bot = activeBots.get(bKey)
+                    return Boolean(bot && !bot.manuallyStopped && bot.runId === rId)
+                }
+            )
 
             py.globals.set('gateway_cluster_enabled', Boolean(env.GATEWAY_CLUSTER_MODE))
             py.globals.set('gateway_check_lock', async (bKey: string, rId: string) => {
@@ -478,7 +497,10 @@ export async function startGatewayPythonBot(
     }
 
     const inFlight = startingLocks.get(key)
-    if (inFlight) return inFlight
+    if (inFlight) {
+        pendingStarts.set(key, {bundle, slug, entryOverride})
+        return inFlight
+    }
 
     clearReviveTimer(key)
     const prevRestarts = activeBots.get(key)?.restartCount ?? 0
@@ -745,6 +767,11 @@ export async function startGatewayPythonBot(
         }
     })().finally(() => {
         startingLocks.delete(key)
+        const queued = pendingStarts.get(key)
+        if (queued) {
+            pendingStarts.delete(key)
+            void startGatewayPythonBot(queued.bundle, queued.slug, queued.entryOverride)
+        }
     })
 
     startingLocks.set(key, launchPromise)
@@ -758,8 +785,9 @@ export async function stopGatewayPythonBot(
 ): Promise<boolean> {
     const key = botKey(enterpriseId, moduleId)
     clearReviveTimer(key)
-    const existing = activeBots.get(key)
+    if (!opts.silent) pendingStarts.delete(key)
 
+    const existing = activeBots.get(key)
     if (existing) {
         existing.manuallyStopped = true
         existing.status = 'stopped'
@@ -774,6 +802,8 @@ export async function stopGatewayPythonBot(
         await killChildProcessGracefully(existing.process)
     }
 
+    // Сначала обрываем все висящие HTTP (getUpdates) и WebSocket, затем отменяем все задачи в Pyodide
+    abortBotHttpRequests(key)
     closeBotWebSockets(key)
 
     if (pyodideInstancePromise) {
@@ -833,6 +863,8 @@ export async function stopAllGatewayBots(reason = 'shutdown'): Promise<number> {
             // ignore
         }
     }
+    abortBotHttpRequests()
+    closeBotWebSockets()
     return entries.length
 }
 
@@ -1025,6 +1057,8 @@ export async function runPythonScriptOnce(
     } catch (err: any) {
         return {ok: false, result: null, logs, error: err?.message || String(err)}
     } finally {
+        abortBotHttpRequests(runKey)
+        closeBotWebSockets(runKey)
         botLogSinks.delete(runKey)
     }
 }
@@ -1075,7 +1109,8 @@ export async function checkActiveBotsInMemory(): Promise<{ childrenRssMb: number
             reviveAttempts.set(key, 0)
         }
 
-        if (bot.status === 'error' && !reviveTimers.has(key) && bot.lastError !== 'no_entry') {
+        const nonRetryable = bot.lastError === 'no_entry' || bot.lastError === 'system_exit'
+        if (bot.status === 'error' && !reviveTimers.has(key) && !nonRetryable) {
             scheduleBotRevive(bot.enterpriseId, bot.moduleId, bot.slug, bot.entryOverride, 'восстановление из error')
             continue
         }
@@ -1250,7 +1285,8 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{ checked: 
                     existing?.status === 'starting' ||
                     startingLocks.has(key) ||
                     reviveTimers.has(key) ||
-                    existing?.lastError === 'no_entry'
+                    existing?.lastError === 'no_entry' ||
+                    existing?.lastError === 'system_exit'
                 ) {
                     continue
                 }

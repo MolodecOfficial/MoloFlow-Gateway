@@ -2,6 +2,8 @@
 import {Collection, Db, MongoClient} from 'mongodb'
 import {env} from '../config/env.js'
 
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i
+
 export interface GatewayModuleFile {
     name: string
     path: string
@@ -69,8 +71,12 @@ export async function connectDatabase(): Promise<Db> {
 }
 
 export async function getTenantDb(enterpriseId: string): Promise<Db> {
+    const clean = String(enterpriseId || '').trim().toLowerCase()
+    if (!OBJECT_ID_RE.test(clean)) {
+        throw new Error(`Некорректный enterpriseId для getTenantDb: «${enterpriseId}»`)
+    }
     const mongoClient = await getMongoClient()
-    return mongoClient.db(`molo_ent_${enterpriseId.trim().toLowerCase()}`)
+    return mongoClient.db(`molo_ent_${clean}`)
 }
 
 export async function getEndpoints(): Promise<Collection<GatewayEndpoint>> {

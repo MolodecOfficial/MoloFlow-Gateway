@@ -5,6 +5,7 @@ import crypto from 'node:crypto'
 import {getTenantDb} from '../database/mongo.js'
 import {env} from '../config/env.js'
 
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i
 const DIRECTORY_ROOT_KEYS = new Set([
     '_id', 'id', 'title', 'code', 'description',
     'parentId', 'directorySlug', 'enterpriseId',
@@ -33,10 +34,14 @@ export function verifyInternalDbToken(token: string | undefined, enterpriseId: s
 }
 
 function toId(val: any) {
-    if (typeof val === 'string' && /^[a-f0-9]{24}$/i.test(val)) {
+    if (typeof val === 'string' && OBJECT_ID_RE.test(val)) {
         return new ObjectId(val)
     }
     return val
+}
+
+function escapeRegex(text: string): string {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 function flattenDirectoryItem(doc: any) {
@@ -69,15 +74,60 @@ function flattenMoloRecord(doc: any) {
     }
 }
 
+function translateValueCond(val: any): any {
+    if (!val || typeof val !== 'object' || Array.isArray(val) || val instanceof Date) {
+        return val
+    }
+    const keys = Object.keys(val)
+    if (!keys.some(k => k.startsWith('$'))) return val
+
+    const out: Record<string, any> = {}
+    for (const [op, v] of Object.entries(val)) {
+        if (op === '$contains') {
+            out.$regex = escapeRegex(String(v ?? ''))
+            out.$options = 'i'
+        } else if (op === '$startsWith') {
+            out.$regex = `^${escapeRegex(String(v ?? ''))}`
+            out.$options = 'i'
+        } else if (['$eq', '$ne', '$gt', '$gte', '$lt', '$lte', '$in', '$nin', '$exists', '$regex', '$options'].includes(op)) {
+            out[op] = v
+        }
+    }
+    return out
+}
+
+function buildRecordFilter(raw: any, prefix = 'data.', depth = 0): Record<string, any> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || depth > 4) return {}
+    const out: Record<string, any> = {}
+    for (const [k, v] of Object.entries(raw)) {
+        if ((k === '$or' || k === '$and' || k === '$nor') && Array.isArray(v)) {
+            out[k] = v.map(sub => buildRecordFilter(sub, prefix, depth + 1))
+        } else if (k === '_id') {
+            out._id = toId(v)
+        } else if (k === 'createdAt' || k === 'updatedAt') {
+            out[k] = translateValueCond(v)
+        } else if (!k.startsWith('$')) {
+            out[`${prefix}${k}`] = translateValueCond(v)
+        }
+    }
+    return out
+}
+
+function extractEqualityFields(raw: any): Record<string, any> {
+    const out: Record<string, any> = {}
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+    for (const [k, v] of Object.entries(raw)) {
+        if (k.startsWith('$') || k === '_id') continue
+        if (v === null || typeof v !== 'object') out[k] = v
+    }
+    return out
+}
+
 function inferFieldType(val: any): string {
     if (typeof val === 'boolean') return 'boolean'
     if (typeof val === 'number') return 'number'
     if (val && typeof val === 'object') return 'json'
     return 'string'
-}
-
-function escapeRegex(text: string): string {
-    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 async function resolveGatewayDepartmentPair(
@@ -88,23 +138,25 @@ async function resolveGatewayDepartmentPair(
     const cleanDept = String(rawDept || '').trim()
     const cleanKey = String(rawKey || '').trim()
     const orConds: any[] = []
-    if (cleanKey) {
-        orConds.push({key: new RegExp(`^${escapeRegex(cleanKey)}$`, 'i')})
-    }
+    if (cleanKey) orConds.push({key: new RegExp(`^${escapeRegex(cleanKey)}$`, 'i')})
     if (cleanDept) {
         orConds.push({key: new RegExp(`^${escapeRegex(cleanDept)}$`, 'i')})
         orConds.push({name: new RegExp(`^${escapeRegex(cleanDept)}$`, 'i')})
     }
     if (orConds.length) {
         const dept: any = await tenantDb.collection('directory_departments').findOne({$or: orConds})
-        if (dept?.name && dept?.key) {
-            return {name: String(dept.name), key: String(dept.key)}
-        }
+        if (dept?.name && dept?.key) return {name: String(dept.name), key: String(dept.key)}
     }
     return {name: cleanDept, key: cleanKey}
 }
 
-async function ensureMoloDatabaseSchema(tenantDb: any, enterpriseId: string, dbName: string, colName: string, sampleDoc?: Record<string, any>) {
+async function ensureMoloDatabaseSchema(
+    tenantDb: any,
+    enterpriseId: string,
+    dbName: string,
+    colName: string,
+    sampleDoc?: Record<string, any>
+) {
     if (['company', 'workspace', 'directories'].includes(dbName)) return
     const moloDbs = tenantDb.collection('molodatabases')
     const existing: any = await moloDbs.findOne({name: dbName})
@@ -120,14 +172,14 @@ async function ensureMoloDatabaseSchema(tenantDb: any, enterpriseId: string, dbN
             enterpriseId,
             name: dbName,
             title: dbName,
-            description: 'Создано автоматически Python-модулем',
+            description: 'Создано автоматически модулем',
             collections: [{
                 name: colName,
                 title: colName,
                 strict: false,
                 fields: newFields
             }],
-            createdBy: {_id: 'system', name: 'Python Bot'},
+            createdBy: {_id: 'system', name: 'Gateway Module'},
             createdAt: new Date(),
             updatedAt: new Date()
         })
@@ -168,7 +220,12 @@ export async function executeGatewayMoloDbOp(
     colName: string,
     body: any
 ) {
-    const tenantDb = await getTenantDb(enterpriseId)
+    const cleanEntId = String(enterpriseId || '').trim().toLowerCase()
+    if (!OBJECT_ID_RE.test(cleanEntId)) {
+        throw new Error(`Некорректный enterpriseId: «${enterpriseId}»`)
+    }
+
+    const tenantDb = await getTenantDb(cleanEntId)
     const op = String(body?.op || 'find')
     const cleanCol = colName.replace(/^dir_/, '')
     const limit = Math.min(Math.max(Number(body?.limit) || 50, 1), 10000)
@@ -189,14 +246,14 @@ export async function executeGatewayMoloDbOp(
         for (const [k, v] of Object.entries(rawFilter)) {
             if (k === '_id') filter._id = toId(v)
             else if (!isSystemMeta && !DIRECTORY_ROOT_KEYS.has(k) && !k.startsWith('attributes.')) {
-                filter[`attributes.${k}`] = v
+                filter[`attributes.${k}`] = translateValueCond(v)
             } else {
-                filter[k] = v
+                filter[k] = translateValueCond(v)
             }
         }
 
         if (body?.search && typeof body.search === 'string' && body.search.trim()) {
-            const rx = {$regex: body.search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i'}
+            const rx = {$regex: escapeRegex(body.search.trim()), $options: 'i'}
             filter.$or = [
                 {title: rx},
                 {code: rx},
@@ -241,6 +298,20 @@ export async function executeGatewayMoloDbOp(
         if (op === 'insert') {
             const input = {...(body?.doc || {})}
             delete input._id
+            const now = new Date()
+
+            if (isSystemMeta) {
+                const docToInsert = {
+                    _id: new ObjectId(),
+                    enterpriseId: cleanEntId,
+                    ...input,
+                    createdAt: now,
+                    updatedAt: now
+                }
+                await collection.insertOne(docToInsert)
+                return {success: true, item: {...docToInsert, _id: String(docToInsert._id)}}
+            }
+
             const rawAttrs = input.attributes && typeof input.attributes === 'object' ? input.attributes : {}
             const attrs: Record<string, any> = {}
             for (const [k, v] of Object.entries(rawAttrs)) {
@@ -252,7 +323,6 @@ export async function executeGatewayMoloDbOp(
                     delete input[k]
                 }
             }
-            const now = new Date()
             if (cleanCol === 'departments' && (attrs.department || input.departmentKey || attrs.departmentKey)) {
                 const pair = await resolveGatewayDepartmentPair(
                     tenantDb,
@@ -267,7 +337,7 @@ export async function executeGatewayMoloDbOp(
             }
             const docToInsert = {
                 _id: new ObjectId(),
-                enterpriseId,
+                enterpriseId: cleanEntId,
                 directorySlug: cleanCol,
                 title: input.title || '',
                 code: input.code || '',
@@ -281,7 +351,7 @@ export async function executeGatewayMoloDbOp(
             return {success: true, item: flattenDirectoryItem(docToInsert)}
         }
         if (op === 'update') {
-            const targetFilter = body?.id ? {_id: toId(body.id)} : filter
+            const targetFilter = body?.id ? {...filter, _id: toId(body.id)} : filter
             const patch = {...(body?.patch || {})}
             delete patch._id
             const $set: Record<string, any> = {updatedAt: new Date()}
@@ -371,26 +441,37 @@ export async function executeGatewayMoloDbOp(
         }
     }
 
-    // 4. Пользовательские базы MoloDB (molo_records), например bot_db
+    // 4. Пользовательские базы MoloDB (molo_records)
     const recordsCol = tenantDb.collection('molo_records')
-    const baseFilter: Record<string, any> = {enterpriseId, db: dbName, col: cleanCol}
-    const rawFilter = body?.filter && typeof body.filter === 'object' ? body.filter : {}
-
-    for (const [k, v] of Object.entries(rawFilter)) {
-        if (k === '_id') baseFilter._id = toId(v)
-        else if (k === 'createdAt' || k === 'updatedAt') baseFilter[k] = v
-        else baseFilter[`data.${k}`] = v
+    const baseFilter: Record<string, any> = {
+        enterpriseId: cleanEntId,
+        db: dbName,
+        col: cleanCol,
+        ...buildRecordFilter(body?.filter, 'data.')
     }
 
     if (body?.id) {
         baseFilter._id = toId(body.id)
     }
 
+    if (body?.search && typeof body.search === 'string' && body.search.trim()) {
+        const rx = {$regex: escapeRegex(body.search.trim().slice(0, 100)), $options: 'i'}
+        const dbDef: any = await tenantDb.collection('molodatabases').findOne({name: dbName})
+        const colDef = (dbDef?.collections || []).find((c: any) => c.name === cleanCol)
+        const textFields = (colDef?.fields || [])
+            .filter((f: any) => ['string', 'text', 'select', 'link'].includes(f.type))
+            .slice(0, 8)
+            .map((f: any) => ({[`data.${f.name}`]: rx}))
+        if (textFields.length) {
+            baseFilter.$and = [...(baseFilter.$and || []), {$or: textFields}]
+        }
+    }
+
     const sortRaw = String(body?.sort || '-createdAt')
     const desc = sortRaw.startsWith('-')
     const sortField = desc ? sortRaw.slice(1) : sortRaw
     const sortKey = ['_id', 'createdAt', 'updatedAt'].includes(sortField) ? sortField : `data.${sortField}`
-    const sort: Record<string, 1 | -1> = {[sortKey]: desc ? -1 : 1}
+    const sort: Record<string, 1 | -1> = {[sortKey]: desc ? -1 : 1, _id: desc ? -1 : 1}
 
     if (op === 'find') {
         const docs = await recordsCol.find(baseFilter).sort(sort).skip(skip).limit(limit).toArray()
@@ -406,11 +487,11 @@ export async function executeGatewayMoloDbOp(
     }
     if (op === 'insert') {
         const docData = body?.doc && typeof body.doc === 'object' ? body.doc : {}
-        await ensureMoloDatabaseSchema(tenantDb, enterpriseId, dbName, cleanCol, docData)
+        await ensureMoloDatabaseSchema(tenantDb, cleanEntId, dbName, cleanCol, docData)
         const now = new Date()
         const doc = {
             _id: new ObjectId(),
-            enterpriseId,
+            enterpriseId: cleanEntId,
             db: dbName,
             col: cleanCol,
             data: docData,
@@ -423,12 +504,12 @@ export async function executeGatewayMoloDbOp(
     if (op === 'insertMany') {
         const docsInput: any[] = Array.isArray(body?.docs) ? body.docs : []
         if (docsInput.length) {
-            await ensureMoloDatabaseSchema(tenantDb, enterpriseId, dbName, cleanCol, docsInput[0])
+            await ensureMoloDatabaseSchema(tenantDb, cleanEntId, dbName, cleanCol, docsInput[0])
         }
         const now = new Date()
         const docs = docsInput.map((d) => ({
             _id: new ObjectId(),
-            enterpriseId,
+            enterpriseId: cleanEntId,
             db: dbName,
             col: cleanCol,
             data: d || {},
@@ -440,16 +521,59 @@ export async function executeGatewayMoloDbOp(
     }
     if (op === 'update') {
         const patch = body?.patch && typeof body.patch === 'object' ? body.patch : {}
-        await ensureMoloDatabaseSchema(tenantDb, enterpriseId, dbName, cleanCol, patch)
-        const $set: Record<string, any> = {updatedAt: new Date()}
+        await ensureMoloDatabaseSchema(tenantDb, cleanEntId, dbName, cleanCol, patch)
+        const now = new Date()
+        const $set: Record<string, any> = {updatedAt: now}
         for (const [k, v] of Object.entries(patch)) {
-            $set[`data.${k}`] = v
+            if (k !== '_id') $set[`data.${k}`] = v
         }
+        const updateDoc: Record<string, any> = {$set}
+
+        if (body?.inc && typeof body.inc === 'object') {
+            const $inc: Record<string, number> = {}
+            for (const [k, v] of Object.entries(body.inc)) {
+                if (typeof v === 'number' && Number.isFinite(v)) $inc[`data.${k}`] = v
+            }
+            if (Object.keys($inc).length) updateDoc.$inc = $inc
+        }
+        if (Array.isArray(body?.unset) && body.unset.length) {
+            const $unset: Record<string, ''> = {}
+            for (const k of body.unset) {
+                if (typeof k === 'string' && k) $unset[`data.${k}`] = ''
+            }
+            if (Object.keys($unset).length) updateDoc.$unset = $unset
+        }
+
         if (body?.many) {
-            const res = await recordsCol.updateMany(baseFilter, {$set})
+            const res = await recordsCol.updateMany(baseFilter, updateDoc)
             return {success: true, matched: res.matchedCount, modified: res.modifiedCount}
         }
-        const updated = await recordsCol.findOneAndUpdate(baseFilter, {$set}, {returnDocument: 'after'})
+
+        const existing = await recordsCol.findOne(baseFilter, {sort})
+        if (!existing) {
+            if (body?.upsert) {
+                const seed: Record<string, any> = {...extractEqualityFields(body?.filter), ...patch}
+                if (body?.inc && typeof body.inc === 'object') {
+                    for (const [k, v] of Object.entries(body.inc)) {
+                        if (typeof v === 'number' && Number.isFinite(v)) seed[k] = Number(seed[k] || 0) + v
+                    }
+                }
+                const doc = {
+                    _id: new ObjectId(),
+                    enterpriseId: cleanEntId,
+                    db: dbName,
+                    col: cleanCol,
+                    data: seed,
+                    createdAt: now,
+                    updatedAt: now
+                }
+                await recordsCol.insertOne(doc)
+                return {success: true, matched: 0, modified: 0, upserted: true, item: flattenMoloRecord(doc)}
+            }
+            return {success: true, matched: 0, modified: 0, item: null}
+        }
+
+        const updated = await recordsCol.findOneAndUpdate({_id: existing._id}, updateDoc, {returnDocument: 'after'})
         return {
             success: true,
             matched: updated ? 1 : 0,
@@ -486,7 +610,6 @@ export async function molodbRoutes(app: FastifyInstance) {
         }
     }
 
-    // Совместимо со стандартным путем moloflow_db.py
     app.post('/api/enterprises/:enterpriseId/moloDb/:db/:col', handler)
     app.post('/api/v1/internal/molodb/:enterpriseId/:db/:col', handler)
 }

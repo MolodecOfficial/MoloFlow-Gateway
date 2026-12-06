@@ -1,5 +1,4 @@
 // src/plugins/pyodideTransport.ts
-// Единая точка экспорта компонентов Pyodide-транспорта
 export {
     PYODIDE_NATIVE_PACKAGES,
     WASM_BRIDGED_PACKAGES,
@@ -13,6 +12,7 @@ export {
 } from './pyodide/pypiResolver.js'
 
 export {
+    abortBotHttpRequests,
     closeBotWebSockets,
     attachNodeNetworkBridges,
 } from './pyodide/nodeBridges.js'
