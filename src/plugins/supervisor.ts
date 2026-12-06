@@ -9,6 +9,13 @@ import {env} from '../config/env.js'
 import {getClusterLeaseDoc, INSTANCE_ID, isBotLeader, releaseLease, setBotLeader, startClusterLeaseLoop} from './leader.js'
 import {getInstanceLabel, getRecentDbEvents, getRecentGatewayLogs, gwEvent, gwLog} from './logger.js'
 import {
+    ensureGatewayJsBotsAlive,
+    getAllGatewayJsBotsDetails,
+    getAllGatewayJsBotsSummary,
+    initGatewayJsBots,
+    stopAllGatewayJsBots,
+} from './jsBotManager.js'
+import {
     checkActiveBotsInMemory,
     ensureGatewayBotsAlive,
     getAllGatewayBotsDetails,
@@ -178,7 +185,7 @@ export async function gracefulShutdown(reason: string, code = 0) {
 
         if (isBotLeader()) {
             setBotLeader(false)
-            await stopAllGatewayBots(reason)
+            await Promise.all([stopAllGatewayBots(reason), stopAllGatewayJsBots(reason)])
             await releaseLease()
         }
         await closeHttpServer?.().catch(() => {})
@@ -188,8 +195,21 @@ export async function gracefulShutdown(reason: string, code = 0) {
     }
 }
 
+export function getCombinedBotsSummary() {
+    const py = getAllGatewayBotsSummary()
+    const js = getAllGatewayJsBotsSummary()
+    return {
+        total: py.total + js.total,
+        running: py.running + js.running,
+        starting: py.starting + js.starting,
+        errored: py.errored + js.errored,
+        childrenRssMb: py.childrenRssMb + js.childrenRssMb,
+        items: [...py.items, ...js.items],
+    }
+}
+
 export function getSupervisorInfo() {
-    const botsSummary = getAllGatewayBotsSummary()
+    const botsSummary = getCombinedBotsSummary()
     return {
         instanceId: INSTANCE_ID,
         name: getInstanceLabel(),
@@ -201,7 +221,7 @@ export function getSupervisorInfo() {
 }
 
 export async function getDiagnosticsReport() {
-    const botsSummary = getAllGatewayBotsSummary()
+    const botsSummary = getCombinedBotsSummary()
     const [events, lease] = await Promise.all([
         getRecentDbEvents(40),
         getClusterLeaseDoc(),
@@ -219,7 +239,7 @@ export async function getDiagnosticsReport() {
             memory: getMemorySnapshot(botsSummary.childrenRssMb),
         },
         ...(env.GATEWAY_CLUSTER_MODE ? {clusterLease: lease} : {}),
-        bots: getAllGatewayBotsDetails(true),
+        bots: [...getAllGatewayBotsDetails(true), ...getAllGatewayJsBotsDetails(true)],
         recentEvents: events,
         recentConsoleLogs: getRecentGatewayLogs(80),
     }
@@ -258,7 +278,10 @@ export async function startSupervisor(opts: { closeServer?: () => Promise<void> 
     if (env.GATEWAY_CLUSTER_MODE) {
         await startClusterLeaseLoop({
             isShuttingDown: () => shuttingDown,
-            onLeaderRenewed: () => void ensureGatewayBotsAlive(),
+            onLeaderRenewed: () => {
+                void ensureGatewayBotsAlive()
+                void ensureGatewayJsBotsAlive()
+            },
             onBecomeLeader: async (reason) => {
                 if (isBotLeader()) return
                 setBotLeader(true)
@@ -269,12 +292,16 @@ export async function startSupervisor(opts: { closeServer?: () => Promise<void> 
                     message: `Сервер принял роль ведущего (${reason}) — запускаю ботов`,
                     alert: true,
                 })
-                await initGatewayPythonBots()
+                await Promise.all([initGatewayPythonBots(), initGatewayJsBots()])
             },
             onStepDown: async (reason) => {
                 if (!isBotLeader()) return
                 setBotLeader(false)
-                const stopped = await stopAllGatewayBots(`передача роли: ${reason}`)
+                const [pyStopped, jsStopped] = await Promise.all([
+                    stopAllGatewayBots(`передача роли: ${reason}`),
+                    stopAllGatewayJsBots(`передача роли: ${reason}`),
+                ])
+                const stopped = pyStopped + jsStopped
                 gwEvent({
                     level: 'WARN',
                     scope: 'Gateway',
@@ -286,8 +313,11 @@ export async function startSupervisor(opts: { closeServer?: () => Promise<void> 
         })
     } else {
         setBotLeader(true)
-        void initGatewayPythonBots()
-        setInterval(() => void ensureGatewayBotsAlive(), 60_000).unref()
+        void Promise.all([initGatewayPythonBots(), initGatewayJsBots()])
+        setInterval(() => {
+            void ensureGatewayBotsAlive()
+            void ensureGatewayJsBotsAlive()
+        }, 60_000).unref()
     }
 
     setInterval(() => void watchdogTick(), WATCHDOG_TICK_MS).unref()

@@ -5,8 +5,9 @@ import {publicRoutes} from './routes/public.js'
 import {molodbRoutes} from './routes/molodb.js'
 import {verifyPublishKey} from './plugins/auth.js'
 import {gwLog} from './plugins/logger.js'
-import {ensureGatewayBotsAlive, getAllGatewayBotsSummary} from './plugins/pythonManager.js'
-import {getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
+import {ensureGatewayJsBotsAlive} from './plugins/jsBotManager.js'
+import {ensureGatewayBotsAlive} from './plugins/pythonManager.js'
+import {getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
 
 export async function createApp() {
     const app = Fastify({
@@ -40,6 +41,7 @@ export async function createApp() {
     // Публичный пинг для cron-job.org / UptimeRobot: будит хостинг и в фоне сверяет, что все боты живы
     app.get('/health', async () => {
         void ensureGatewayBotsAlive()
+        void ensureGatewayJsBotsAlive()
         const sup = getSupervisorInfo()
         return {
             success: true,
@@ -48,7 +50,7 @@ export async function createApp() {
             instance: sup.name,
             role: sup.role,
             memory: sup.memory,
-            bots: getAllGatewayBotsSummary(),
+            bots: getCombinedBotsSummary(),
         }
     })
 

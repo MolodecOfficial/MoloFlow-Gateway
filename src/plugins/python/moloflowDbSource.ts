@@ -24,10 +24,18 @@ class Collection:
         return {"id": target} if isinstance(target, str) else {"filter": target or {}}
 
     async def _acall(self, body):
-        bridge_fn = getattr(sys.modules.get("__main__"), "gateway_db_op", None)
+        main_mod = sys.modules.get("__main__")
+        bridge_fn = getattr(main_mod, "gateway_db_op", None)
         if bridge_fn:
+            ent = self._client.enterprise
+            ctx_var = getattr(main_mod, "_CURRENT_BOT_KEY", None)
+            ent_map = getattr(main_mod, "_BOT_ENTERPRISES", None)
+            if ctx_var is not None and isinstance(ent_map, dict):
+                bot_k = ctx_var.get("")
+                if bot_k and ent_map.get(bot_k):
+                    ent = ent_map[bot_k]
             raw = await bridge_fn(
-                self._client.enterprise,
+                ent,
                 self._db,
                 self._name,
                 json.dumps(body, ensure_ascii=False),

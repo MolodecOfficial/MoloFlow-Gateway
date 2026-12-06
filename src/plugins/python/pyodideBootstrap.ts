@@ -163,6 +163,104 @@ _BOT_TASKS = {}
 _BOT_WATCHDOGS = {}
 _ACTIVE_RUN_IDS = {}
 _BOT_SYS_PATHS = {}
+_BOT_ENTERPRISES = {}
+_BOT_ENVS = {}
+
+
+class _ScopedEnviron:
+    """Изолирует .env переменные каждого запущенного в Pyodide бота по _CURRENT_BOT_KEY."""
+
+    def __init__(self, base):
+        self._base = base
+
+    def _bot_env(self):
+        bkey = _CURRENT_BOT_KEY.get("")
+        return _BOT_ENVS.get(bkey) if bkey else None
+
+    def get(self, key, default=None):
+        be = self._bot_env()
+        if be is not None and key in be:
+            return be[key]
+        return self._base.get(key, default)
+
+    def __getitem__(self, key):
+        be = self._bot_env()
+        if be is not None and key in be:
+            return be[key]
+        return self._base[key]
+
+    def __setitem__(self, key, value):
+        bkey = _CURRENT_BOT_KEY.get("")
+        if bkey and not str(key).startswith("MOLO_"):
+            _BOT_ENVS.setdefault(bkey, {})[str(key)] = str(value)
+        else:
+            self._base[key] = value
+
+    def __delitem__(self, key):
+        be = self._bot_env()
+        if be is not None and key in be:
+            del be[key]
+            return
+        del self._base[key]
+
+    def __contains__(self, key):
+        be = self._bot_env()
+        if be is not None and key in be:
+            return True
+        return key in self._base
+
+    def __iter__(self):
+        be = self._bot_env()
+        if be:
+            merged = dict(self._base)
+            merged.update(be)
+            return iter(merged)
+        return iter(self._base)
+
+    def __len__(self):
+        be = self._bot_env()
+        if be:
+            return len(set(self._base.keys()) | set(be.keys()))
+        return len(self._base)
+
+    def keys(self):
+        return list(iter(self))
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+    def values(self):
+        return [self[k] for k in self]
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+    def update(self, *args, **kwargs):
+        for k, v in dict(*args, **kwargs).items():
+            self[k] = v
+
+    def pop(self, key, *args):
+        be = self._bot_env()
+        if be is not None and key in be:
+            return be.pop(key)
+        return self._base.pop(key, *args)
+
+    def copy(self):
+        merged = dict(self._base)
+        be = self._bot_env()
+        if be:
+            merged.update(be)
+        return merged
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+
+os.environ = _ScopedEnviron(os.environ)
+os.getenv = lambda key, default=None: os.environ.get(key, default)
 
 
 def _emit_log(bot_key, text):
@@ -378,6 +476,8 @@ async def _stop_bot_task_async(bot_key):
             except BaseException:
                 pass
 
+    _BOT_ENTERPRISES.pop(bot_key, None)
+    _BOT_ENVS.pop(bot_key, None)
     _cleanup_bot_sys_path(bot_key)
     return True
 
@@ -466,7 +566,6 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
         mod_file = str(getattr(mod_obj, "__file__", "") or "")
         if (
             mod_file.startswith(bot_dir)
-            or mod_name in local_modules
             or ((mod_name == "aiohttp" or mod_name.startswith("aiohttp.")) and not mod_file.startswith(GATEWAY_SITE_DIR))
         ):
             del sys.modules[mod_name]
@@ -474,7 +573,8 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
     import importlib
     importlib.invalidate_caches()
 
-    # Загружаем .env файлы модуля в os.environ (без перезаписи системных MOLO_*)
+    # Загружаем .env файлы модуля в изолированный словарь _BOT_ENVS[bot_key]
+    _BOT_ENVS[bot_key] = {}
     _env_candidates = []
     for _rf in sorted(written_files):
         _bn = os.path.basename(_rf).lower()
@@ -504,12 +604,14 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
                             _v = _v.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
                     elif " #" in _v:
                         _v = _v.split(" #", 1)[0].rstrip()
-                    os.environ[_k] = _v
+                    _BOT_ENVS[bot_key][_k] = _v
         except Exception:
             pass
 
+    _BOT_ENTERPRISES[bot_key] = str(enterprise_id or "")
     import moloflow_db
-    moloflow_db.db.configure(enterprise_id)
+    if not moloflow_db.db.enterprise:
+        moloflow_db.db.configure(enterprise_id)
     return bot_dir
 
 

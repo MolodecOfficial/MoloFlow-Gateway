@@ -2,6 +2,15 @@ import type {FastifyInstance} from 'fastify'
 import {type GatewayModuleBundle, getEndpoints} from '../database/mongo.js'
 import {hashKey, verifyPublishKey} from '../plugins/auth.js'
 import {
+    ensureGatewayJsBotsAlive,
+    getAllGatewayJsBotsDetails,
+    getGatewayJsBotStatus,
+    isJsBotCode,
+    restartGatewayJsBot,
+    startGatewayJsBot,
+    stopGatewayJsBot
+} from '../plugins/jsBotManager.js'
+import {
     ensureGatewayBotsAlive,
     getAllGatewayBotsDetails,
     getGatewayBotStatus,
@@ -14,14 +23,19 @@ import {
 } from '../plugins/pythonManager.js'
 
 async function startBotWithQuickWait(bundle: GatewayModuleBundle, slug: string, file?: string) {
-    const startPromise = startGatewayPythonBot(bundle, slug, file)
+    const isJs = bundle.format === 'js' || bundle.format === 'ts'
+    const startPromise = isJs
+        ? startGatewayJsBot(bundle, slug, file)
+        : startGatewayPythonBot(bundle, slug, file)
     startPromise.catch(() => {
     })
     await Promise.race([
         startPromise,
         new Promise((resolve) => setTimeout(resolve, 3000)),
     ])
-    return getGatewayBotStatus(bundle.enterpriseId, bundle.moduleId)
+    return isJs
+        ? getGatewayJsBotStatus(bundle.enterpriseId, bundle.moduleId)
+        : getGatewayBotStatus(bundle.enterpriseId, bundle.moduleId)
 }
 
 export async function publishRoutes(app: FastifyInstance) {
@@ -63,7 +77,9 @@ export async function publishRoutes(app: FastifyInstance) {
         const bundle = mergeBundleWithVendor(fresh, body.moduleBundle)
 
         const format = body.format || bundle?.format || 'js'
-        const isBot = body.isBot ?? (format === 'py' && bundle ? isBotPythonCode(bundle.code, bundle.files) : false)
+        const isBot = body.isBot ?? (bundle
+            ? (format === 'py' ? isBotPythonCode(bundle.code, bundle.files) : (format === 'js' || format === 'ts') ? isJsBotCode(bundle.code, bundle.files) : false)
+            : false)
 
         const update: Record<string, unknown> = {
             endpointId,
@@ -97,7 +113,7 @@ export async function publishRoutes(app: FastifyInstance) {
         )
 
         let botStatus = null
-        if (format === 'py' && isBot && bundle) {
+        if ((format === 'py' || format === 'js' || format === 'ts') && isBot && bundle) {
             const st = await startBotWithQuickWait(bundle, body.slug, body.file)
             botStatus = {status: st?.status || 'starting', pid: st?.pid}
         }
@@ -126,7 +142,10 @@ export async function publishRoutes(app: FastifyInstance) {
         const ep = await endpoints.findOne({enterpriseId: body.enterpriseId, slug: body.slug})
         const modId = body.moduleId || ep?.moduleId
         if (modId) {
-            await stopGatewayPythonBot(body.enterpriseId, String(modId))
+            await Promise.all([
+                stopGatewayPythonBot(body.enterpriseId, String(modId)),
+                stopGatewayJsBot(body.enterpriseId, String(modId))
+            ])
         }
 
         await endpoints.updateOne(
@@ -144,7 +163,7 @@ export async function publishRoutes(app: FastifyInstance) {
         }
         return {
             success: true,
-            bots: getAllGatewayBotsDetails(true),
+            bots: [...getAllGatewayBotsDetails(true), ...getAllGatewayJsBotsDetails(true)],
         }
     })
 
@@ -163,23 +182,36 @@ export async function publishRoutes(app: FastifyInstance) {
         }
 
         if (body.action === 'revive_all') {
-            const res = await ensureGatewayBotsAlive(true)
-            return {success: true, ...res, bots: getAllGatewayBotsDetails(false)}
+            const [pyRes, jsRes] = await Promise.all([
+                ensureGatewayBotsAlive(true),
+                ensureGatewayJsBotsAlive(true),
+            ])
+            return {
+                success: true,
+                checked: pyRes.checked + jsRes.checked,
+                revived: pyRes.revived + jsRes.revived,
+                bots: [...getAllGatewayBotsDetails(false), ...getAllGatewayJsBotsDetails(false)],
+            }
         }
 
         if (body.action === 'stop') {
-            await stopGatewayPythonBot(body.enterpriseId, body.moduleId)
+            await Promise.all([
+                stopGatewayPythonBot(body.enterpriseId, body.moduleId),
+                stopGatewayJsBot(body.enterpriseId, body.moduleId),
+            ])
             return {success: true, running: false}
         }
 
         if (body.action === 'status') {
-            return {success: true, status: getGatewayBotStatus(body.enterpriseId, body.moduleId)}
+            const st = getGatewayJsBotStatus(body.enterpriseId, body.moduleId) || getGatewayBotStatus(body.enterpriseId, body.moduleId)
+            return {success: true, status: st}
         }
 
         if (body.action === 'restart') {
-            const ok = await restartGatewayPythonBot(body.enterpriseId, body.moduleId, 'ручной перезапуск через API')
+            const ok = (await restartGatewayJsBot(body.enterpriseId, body.moduleId, 'ручной перезапуск через API')) ||
+                (await restartGatewayPythonBot(body.enterpriseId, body.moduleId, 'ручной перезапуск через API'))
             if (ok) {
-                const st = getGatewayBotStatus(body.enterpriseId, body.moduleId)
+                const st = getGatewayJsBotStatus(body.enterpriseId, body.moduleId) || getGatewayBotStatus(body.enterpriseId, body.moduleId)
                 return {success: true, running: st?.running ?? true, status: st?.status || 'running', pid: st?.pid, logs: st?.logs || []}
             }
         }

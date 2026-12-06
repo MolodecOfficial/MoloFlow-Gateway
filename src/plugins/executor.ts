@@ -6,6 +6,19 @@ import {ObjectId} from 'mongodb'
 import {getTenantDb} from '../database/mongo.js'
 import {executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {extractModuleEnv} from './envParser.js'
+import {
+    ALLOWED_NODE_BUILTINS,
+    BLOCKED_MODULES,
+    normalizeRelPath,
+    resolveModuleSubfile,
+    transformEsmToSandboxCjs
+} from './esmTransform.js'
+import {
+    getGatewayJsBotStatus,
+    isJsBotCode,
+    startGatewayJsBot,
+    stopGatewayJsBot
+} from './jsBotManager.js'
 import {ensureModuleNpmDeps} from './npmDeps.js'
 import {
     getGatewayBotStatus,
@@ -16,15 +29,6 @@ import {
     startGatewayPythonBot,
     stopGatewayPythonBot
 } from './pythonManager.js'
-
-const ALLOWED_NODE_BUILTINS = new Set([
-    'path', 'crypto', 'url', 'util', 'buffer', 'events',
-    'querystring', 'stream', 'http', 'https', 'zlib'
-])
-const BLOCKED_MODULES = new Set([
-    'fs', 'fs/promises', 'child_process', 'cluster', 'worker_threads',
-    'vm', 'module', 'os', 'net', 'dgram', 'tls', 'dns', 'mongoose', 'mongodb'
-])
 
 function createGatewayDbClient(enterpriseId: string) {
     const buildCollectionApi = (dbName: string, colName: string) => {
@@ -53,82 +57,7 @@ function createGatewayDbClient(enterpriseId: string) {
     }
 }
 
-export function transformEsmToSandboxCjs(rawCode: string): string {
-    let seq = 0
-    const nextTmp = () => `__molo_imp_${seq++}`
-
-    let out = String(rawCode || '')
-        .replace(
-            /^\s*import\s+[\s\S]*?\s+from\s+['"][^'"]*(composables|useLogger|useNotifications|useWindowManager|useMoloDb)[^'"]*['"]\s*;?/gm,
-            ''
-        )
-        .replace(/^\s*import\s+['"]([^'"]+)['"]\s*;?/gm, (_, mod) => `require(${JSON.stringify(mod)});`)
-        .replace(
-            /^\s*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
-            (_, id, mod) => `const ${id} = require(${JSON.stringify(mod)});`
-        )
-        .replace(
-            /^\s*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
-            (_, defId, namedRaw, mod) => {
-                const tmp = nextTmp()
-                const named = namedRaw.replace(/\s+as\s+/g, ': ')
-                return `const ${tmp} = require(${JSON.stringify(mod)}); const ${defId} = (${tmp} && ${tmp}.__esModule && 'default' in ${tmp}) ? ${tmp}.default : (${tmp}?.default ?? ${tmp}); const {${named}} = ${tmp};`
-            }
-        )
-        .replace(
-            /^\s*import\s+\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
-            (_, namedRaw, mod) => `const {${namedRaw.replace(/\s+as\s+/g, ': ')}} = require(${JSON.stringify(mod)});`
-        )
-        .replace(
-            /^\s*import\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
-            (_, defId, mod) => {
-                const tmp = nextTmp()
-                return `const ${tmp} = require(${JSON.stringify(mod)}); const ${defId} = (${tmp} && ${tmp}.__esModule && 'default' in ${tmp}) ? ${tmp}.default : (${tmp}?.default ?? ${tmp});`
-            }
-        )
-        .replace(/^\s*import\s+type\s+[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm, '')
-
-    out = out
-        .replace(/^\s*export\s+default\s+/gm, 'module.exports.default = ')
-        .replace(/^\s*export\s+(async\s+function|function|class|const|let|var)/gm, '$1')
-        .replace(/^\s*export\s*\{([^}]+)\}\s*;?/gm, (_, body) => {
-            const assigns = body
-                .split(',')
-                .map((s: string) => s.trim())
-                .filter(Boolean)
-                .map((part: string) => {
-                    const m = part.match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/)
-                    if (!m) return ''
-                    const localName = m[1]
-                    const exportName = m[2] || localName
-                    return `exports[${JSON.stringify(exportName)}] = ${localName};`
-                })
-                .filter(Boolean)
-            return assigns.join(' ')
-        })
-
-    return out
-}
-
-function normalizeRelPath(p: string): string {
-    return String(p || '').replace(/\\/g, '/').replace(/^\.?\/+/, '').replace(/\/+/g, '/')
-}
-
-function resolveModuleSubfile(request: string, fromFile: string, files: any[]): any | null {
-    if (!files?.length) return null
-    const baseDir = path.posix.dirname(normalizeRelPath(fromFile || 'index.js'))
-    const joined = normalizeRelPath(path.posix.join(baseDir === '.' ? '' : baseDir, request))
-    const candidates = [
-        joined,
-        `${joined}.js`,
-        `${joined}.ts`,
-        `${joined}.mjs`,
-        `${joined}.json`,
-        `${joined}/index.js`,
-        `${joined}/index.ts`
-    ]
-    return files.find((f: any) => candidates.includes(normalizeRelPath(f?.path || f?.name || ''))) || null
-}
+export {transformEsmToSandboxCjs}
 
 export async function executeTenantEndpointModule(params: {
     enterpriseId: string
@@ -145,14 +74,25 @@ export async function executeTenantEndpointModule(params: {
 
     const quickAction = String(context?.query?.action || context?.body?.action || '').toLowerCase()
     if (!quickAction) {
-        const runningBot = getGatewayBotStatus(enterpriseId, moduleId)
-        if (runningBot?.running) {
+        const runningPyBot = getGatewayBotStatus(enterpriseId, moduleId)
+        if (runningPyBot?.running) {
             return {
                 executed: true,
                 status: 200,
                 data: {
                     type: 'python_bot_daemon',
-                    ...runningBot,
+                    ...runningPyBot,
+                }
+            }
+        }
+        const runningJsBot = getGatewayJsBotStatus(enterpriseId, moduleId)
+        if (runningJsBot?.running) {
+            return {
+                executed: true,
+                status: 200,
+                data: {
+                    type: 'js_bot_daemon',
+                    ...runningJsBot,
                 }
             }
         }
@@ -259,6 +199,43 @@ export async function executeTenantEndpointModule(params: {
 
     if (!rawCode.trim()) {
         return {executed: false}
+    }
+
+    // ── ДОЛГОЖИВУЩИЕ JS / TS БОТЫ В WORKER THREADS ──
+    if (isJsBotCode(rawCode, moduleFiles)) {
+        const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
+        const bundle = mergeBundleWithVendor(fresh, moduleBundle)
+        if (bundle) {
+            const action = String(context?.query?.action || context?.body?.action || '').toLowerCase()
+            if (action === 'stop') {
+                await stopGatewayJsBot(enterpriseId, moduleId)
+                return {executed: true, status: 200, data: {status: 'stopped', module: bundle.name}}
+            }
+            if (action === 'restart') {
+                const p = startGatewayJsBot(bundle, slug || bundle.fileName, file)
+                p.catch(() => {})
+                await Promise.race([p, new Promise(r => setTimeout(r, 2000))])
+                const st = getGatewayJsBotStatus(enterpriseId, moduleId)
+                return {
+                    executed: true,
+                    status: 200,
+                    data: {type: 'js_bot_daemon', ...st, module: bundle.name}
+                }
+            }
+
+            let status = getGatewayJsBotStatus(enterpriseId, moduleId)
+            if (!status || !status.running) {
+                const p = startGatewayJsBot(bundle, slug || bundle.fileName, file)
+                p.catch(() => {})
+                await Promise.race([p, new Promise(r => setTimeout(r, 2000))])
+                status = getGatewayJsBotStatus(enterpriseId, moduleId)
+            }
+            return {
+                executed: true,
+                status: 200,
+                data: {type: 'js_bot_daemon', ...status}
+            }
+        }
     }
 
     const code = transformEsmToSandboxCjs(rawCode)
