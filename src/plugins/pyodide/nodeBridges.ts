@@ -42,7 +42,8 @@ export function closeBotWebSockets(botKey?: string) {
 
 async function resolveWebSocketCtor(): Promise<{ ctor: any; isNodeWs: boolean } | null> {
     try {
-        const wsMod: any = await import('ws')
+        const wsPkg = 'ws'
+        const wsMod: any = await import(wsPkg)
         const ctor = wsMod.WebSocket || wsMod.default
         if (typeof ctor === 'function') {
             return {ctor, isNodeWs: true}
