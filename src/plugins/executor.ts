@@ -3,7 +3,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import {createRequire} from 'node:module'
 import {ObjectId} from 'mongodb'
-import {getTenantDb} from '../database/mongo.js'
+import {type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
 import {executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {extractModuleEnv} from './envParser.js'
 import {
@@ -13,12 +13,7 @@ import {
     resolveModuleSubfile,
     transformEsmToSandboxCjs
 } from './esmTransform.js'
-import {
-    getGatewayJsBotStatus,
-    isJsBotCode,
-    startGatewayJsBot,
-    stopGatewayJsBot
-} from './jsBotManager.js'
+import {getGatewayJsBotStatus, isJsBotCode, startGatewayJsBot, stopGatewayJsBot} from './jsBotManager.js'
 import {ensureModuleNpmDeps} from './npmDeps.js'
 import {
     getGatewayBotStatus,
@@ -54,6 +49,41 @@ function createGatewayDbClient(enterpriseId: string) {
         return new Proxy({collection} as Record<string, any>, {
             get: (t, prop: string) => (prop in t ? t[prop] : typeof prop === 'string' ? collection(prop) : undefined)
         })
+    }
+}
+
+async function syncGatewayEndpointState(
+    enterpriseId: string,
+    slug: string,
+    moduleId: string,
+    bundle: GatewayModuleBundle,
+    enabled: boolean
+) {
+    try {
+        const endpointsCol = await getEndpoints()
+        const cleanSlug = slug || bundle.fileName
+        await endpointsCol.updateOne(
+            {enterpriseId, slug: cleanSlug},
+            {
+                $set: {
+                    enterpriseId,
+                    slug: cleanSlug,
+                    moduleId,
+                    format: bundle.format,
+                    isBot: true,
+                    enabled,
+                    updatedAt: new Date(),
+                },
+                $setOnInsert: {
+                    endpointId: `${enterpriseId}_${cleanSlug}`,
+                    name: bundle.name,
+                    createdAt: new Date(),
+                },
+            },
+            {upsert: true}
+        )
+    } catch {
+        // non-critical
     }
 }
 
@@ -115,14 +145,17 @@ export async function executeTenantEndpointModule(params: {
 
         const action = String(context?.query?.action || context?.body?.action || '').toLowerCase()
         const isBot = isBotPythonCode(bundle.code, bundle.files)
+        const resolvedSlug = slug || bundle.fileName
 
         if (isBot) {
             if (action === 'stop') {
                 await stopGatewayPythonBot(enterpriseId, moduleId)
+                await syncGatewayEndpointState(enterpriseId, resolvedSlug, moduleId, bundle, false)
                 return {executed: true, status: 200, data: {status: 'stopped', module: bundle.name}}
             }
             if (action === 'restart') {
-                const p = startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                await syncGatewayEndpointState(enterpriseId, resolvedSlug, moduleId, bundle, true)
+                const p = startGatewayPythonBot(bundle, resolvedSlug, file)
                 p.catch(() => {
                 })
                 await Promise.race([p, new Promise(r => setTimeout(r, 3000))])
@@ -140,7 +173,8 @@ export async function executeTenantEndpointModule(params: {
 
             let status = getGatewayBotStatus(enterpriseId, moduleId)
             if (!status || !status.running) {
-                const p = startGatewayPythonBot(bundle, slug || bundle.fileName, file)
+                await syncGatewayEndpointState(enterpriseId, resolvedSlug, moduleId, bundle, true)
+                const p = startGatewayPythonBot(bundle, resolvedSlug, file)
                 p.catch(() => {
                 })
                 await Promise.race([p, new Promise(r => setTimeout(r, 3000))])
@@ -184,9 +218,11 @@ export async function executeTenantEndpointModule(params: {
     let rawCode = ''
     let entryPath = 'index.js'
     if (file && moduleFiles.length) {
-        const foundFile = moduleFiles.find(
-            (f: any) => f.isServerFile && (f.name === file || f.path === file || f.name === `${file}.ts` || f.name === `${file}.js`)
-        )
+        const matchByName = (f: any) =>
+            f.name === file || f.path === file || f.name === `${file}.ts` || f.name === `${file}.js`
+        const foundFile =
+            moduleFiles.find((f: any) => f.isServerFile && matchByName(f)) ||
+            moduleFiles.find(matchByName)
         if (foundFile?.code) {
             rawCode = String(foundFile.code)
             entryPath = normalizeRelPath(foundFile.path || foundFile.name || 'index.js')
@@ -206,13 +242,16 @@ export async function executeTenantEndpointModule(params: {
         const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
         const bundle = mergeBundleWithVendor(fresh, moduleBundle)
         if (bundle) {
+            const resolvedSlug = slug || bundle.fileName
             const action = String(context?.query?.action || context?.body?.action || '').toLowerCase()
             if (action === 'stop') {
                 await stopGatewayJsBot(enterpriseId, moduleId)
+                await syncGatewayEndpointState(enterpriseId, resolvedSlug, moduleId, bundle, false)
                 return {executed: true, status: 200, data: {status: 'stopped', module: bundle.name}}
             }
             if (action === 'restart') {
-                const p = startGatewayJsBot(bundle, slug || bundle.fileName, file)
+                await syncGatewayEndpointState(enterpriseId, resolvedSlug, moduleId, bundle, true)
+                const p = startGatewayJsBot(bundle, resolvedSlug, file)
                 p.catch(() => {})
                 await Promise.race([p, new Promise(r => setTimeout(r, 2000))])
                 const st = getGatewayJsBotStatus(enterpriseId, moduleId)
@@ -225,7 +264,8 @@ export async function executeTenantEndpointModule(params: {
 
             let status = getGatewayJsBotStatus(enterpriseId, moduleId)
             if (!status || !status.running) {
-                const p = startGatewayJsBot(bundle, slug || bundle.fileName, file)
+                await syncGatewayEndpointState(enterpriseId, resolvedSlug, moduleId, bundle, true)
+                const p = startGatewayJsBot(bundle, resolvedSlug, file)
                 p.catch(() => {})
                 await Promise.race([p, new Promise(r => setTimeout(r, 2000))])
                 status = getGatewayJsBotStatus(enterpriseId, moduleId)
@@ -300,41 +340,58 @@ export async function executeTenantEndpointModule(params: {
         return req
     }
 
+    const hasSelfCall = (fnName: string) =>
+        new RegExp(`^[ \\t]{0,2}(await\\s+)?${fnName}\\s*\\([^)]*\\)\\s*;?\\s*$`, 'm').test(code)
+    const skipHandler = hasSelfCall('handler')
+    const skipMain = hasSelfCall('main')
+    const skipRun = hasSelfCall('run')
+
     const exportsObj: Record<string, any> = {}
     const moduleObj: {exports: any} = {exports: exportsObj}
     const wrappedCode = `
       (async function(exports, require, module, context, moduleData, console, useLogger, useWindowManager, useNotifications, fetch, Buffer, setTimeout, clearTimeout, db, useMoloDb, process, dotenv, env) {
         ${code}
         const exportedDefault = module.exports && typeof module.exports === 'object' && 'default' in module.exports ? module.exports.default : undefined;
-        if (typeof handler === 'function') return await handler(context);
-        if (typeof main === 'function') return await main(context);
-        if (typeof run === 'function') return await run(context);
+        if (!${skipHandler} && typeof handler === 'function') return await handler(context);
+        if (!${skipMain} && typeof main === 'function') return await main(context);
+        if (!${skipRun} && typeof run === 'function') return await run(context);
         if (typeof exportedDefault === 'function') return await exportedDefault(context);
         return Object.keys(module.exports || {}).length ? module.exports : exports;
       })
     `
 
     const script = new vm.Script(wrappedCode)
-    let rawResult = await script.runInThisContext()(
-        exportsObj,
-        buildRequire(entryPath),
-        moduleObj,
-        context,
-        context,
-        console,
-        noopLogger,
-        () => ({openWindow: noop}),
-        () => ({info: noop, success: noop, warning: noop, error: noop}),
-        fetch,
-        Buffer,
-        setTimeout,
-        clearTimeout,
-        db,
-        useMoloDb,
-        sandboxProcess,
-        dotenvStub,
-        {...moduleEnv}
-    )
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null
+    let rawResult: any
+    try {
+        rawResult = await Promise.race([
+            script.runInThisContext()(
+                exportsObj,
+                buildRequire(entryPath),
+                moduleObj,
+                context,
+                context,
+                console,
+                noopLogger,
+                () => ({openWindow: noop}),
+                () => ({info: noop, success: noop, warning: noop, error: noop}),
+                fetch,
+                Buffer,
+                setTimeout,
+                clearTimeout,
+                db,
+                useMoloDb,
+                sandboxProcess,
+                dotenvStub,
+                {...moduleEnv}
+            ),
+            new Promise<never>((_, reject) => {
+                timeoutHandle = setTimeout(() => reject(new Error('Script execution timeout (25s)')), 25_000)
+            })
+        ])
+    } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle)
+    }
 
     if (typeof Response !== 'undefined' && rawResult instanceof Response) {
         const text = await rawResult.text()

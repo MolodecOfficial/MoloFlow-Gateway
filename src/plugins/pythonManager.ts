@@ -66,7 +66,6 @@ const reviveTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const reviveAttempts = new Map<string, number>()
 const moduleUpdatedAtCache = new Map<string, number>()
 const bundleFingerprints = new Map<string, string>()
-// Кэшируем только лёгкий список WASM-пакетов без удержания тяжёлого vendorZipBase64 в RAM
 const vendorCacheByBot = new Map<string, { depsHash: string; pyodidePackages?: string[] }>()
 const loadedPyodidePkgs = new Set<string>()
 const botLogSinks = new Map<string, (line: string) => void>()
@@ -80,7 +79,8 @@ let hotReloadStarted = false
 let lastAliveCheckAt = 0
 let aliveCheckInFlight: Promise<{ checked: number; revived: number }> | null = null
 
-const botKey = (enterpriseId: string, moduleId: string) => `${enterpriseId}_${moduleId}`
+const botKey = (enterpriseId: string, moduleId: string) =>
+    `${String(enterpriseId).trim().toLowerCase()}_${String(moduleId).trim().toLowerCase()}`
 
 export function mergeBundleWithVendor(
     fresh: GatewayModuleBundle | null | undefined,
@@ -707,7 +707,6 @@ export async function startGatewayPythonBot(
                 bundle.vendorZipBase64,
                 extraWheels
             )
-            // Освобождаем кэши PyPI и буферы сразу после распаковки
             clearPyodideResolverCaches()
 
             const allFiles = [
@@ -802,7 +801,6 @@ export async function stopGatewayPythonBot(
         await killChildProcessGracefully(existing.process)
     }
 
-    // Сначала обрываем все висящие HTTP (getUpdates) и WebSocket, затем отменяем все задачи в Pyodide
     abortBotHttpRequests(key)
     closeBotWebSockets(key)
 
@@ -1256,10 +1254,28 @@ export async function ensureGatewayBotsAlive(force = false): Promise<{ checked: 
                 .toArray()
 
             const publishedKeys = new Set(
-                published.filter(ep => ep.enterpriseId && ep.moduleId).map(ep => botKey(ep.enterpriseId, String(ep.moduleId)))
+                published
+                    .filter(ep => ep.enterpriseId && ep.moduleId)
+                    .map(ep => botKey(ep.enterpriseId, String(ep.moduleId)))
             )
+
             for (const bot of [...activeBots.values()]) {
                 if (!publishedKeys.has(bot.key) && !startingLocks.has(bot.key)) {
+                    // Дополнительная проверка в molo_endpoints предприятия перед остановкой
+                    let stillEnabledInTenant = false
+                    try {
+                        const tenantDb = await getTenantDb(bot.enterpriseId)
+                        const tenantEp = await tenantDb.collection('molo_endpoints').findOne({
+                            moduleId: bot.moduleId,
+                            enabled: {$ne: false},
+                            connectPublished: true,
+                        })
+                        stillEnabledInTenant = Boolean(tenantEp)
+                    } catch {
+                        stillEnabledInTenant = true
+                    }
+                    if (stillEnabledInTenant) continue
+
                     gwEvent({
                         level: 'INFO',
                         scope: `Bot:${bot.slug}`,
