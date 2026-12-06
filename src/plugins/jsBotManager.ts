@@ -1,6 +1,5 @@
 // src/plugins/jsBotManager.ts
 import crypto from 'node:crypto'
-import path from 'node:path'
 import {Worker} from 'node:worker_threads'
 import {ObjectId} from 'mongodb'
 import {type GatewayModuleBundle, getEndpoints, getTenantDb} from '../database/mongo.js'
@@ -138,10 +137,17 @@ function scheduleJsBotRevive(
         const botState = activeJsBots.get(key)
         if (botState?.manuallyStopped) return
 
-        const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
-        if (!fresh) return
+        try {
+            const fresh = await loadModuleBundleFromDb(enterpriseId, moduleId)
+            if (!fresh) {
+                scheduleJsBotRevive(enterpriseId, moduleId, slug, entryOverride, 'модуль временно недоступен в БД')
+                return
+            }
 
-        await startGatewayJsBot(fresh, slug, entryOverride, {isRevive: true})
+            await startGatewayJsBot(fresh, slug, entryOverride, {isRevive: true})
+        } catch (err: any) {
+            scheduleJsBotRevive(enterpriseId, moduleId, slug, entryOverride, err?.message || 'ошибка переподъёма')
+        }
     }, delayMs)
     timer.unref()
     reviveTimers.set(key, timer)
@@ -236,9 +242,11 @@ parentPort.on('message', (msg) => {
     }
     if (msg.type === 'shutdown') {
         try { process.emit('SIGTERM', 'SIGTERM'); } catch {}
-        setTimeout(() => process.exit(0), 150);
+        setTimeout(() => process.exit(0), 1200);
     }
 });
+
+setInterval(() => post({ type: 'heartbeat' }), 30_000).unref();
 
 function normalizeRel(p) {
     return String(p || '').replace(/\\\\/g, '/').replace(/^\\.?\\/+/, '').replace(/\\/+/g, '/');
@@ -431,6 +439,13 @@ export async function startGatewayJsBot(
 
             worker.on('message', async (msg: any) => {
                 if (!msg || bot.worker !== worker) return
+                if (msg.type === 'heartbeat') {
+                    bot.lastHeartbeat = Date.now()
+                    if (bot.status === 'running' && Date.now() - bot.startedAt > 60_000) {
+                        reviveAttempts.set(key, 0)
+                    }
+                    return
+                }
                 if (msg.type === 'log') {
                     pushBotLog(bot, msg.level || 'INFO', msg.message || '')
                     return
@@ -540,7 +555,7 @@ export async function stopGatewayJsBot(
         }
         await Promise.race([
             new Promise<void>(resolve => worker.once('exit', () => resolve())),
-            new Promise<void>(resolve => setTimeout(resolve, 600)),
+            new Promise<void>(resolve => setTimeout(resolve, 1600)),
         ])
         try {
             await worker.terminate()

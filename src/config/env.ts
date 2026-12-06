@@ -47,7 +47,7 @@ const schema = z.object({
     GATEWAY_DB_EVENT_LOGS: bool(true),
 
     // ── Кластер из нескольких хостингов (по умолчанию выключен — без лишних запросов к БД) ──
-    GATEWAY_CLUSTER_MODE: bool(false),
+    GATEWAY_CLUSTER_MODE: bool(true),
     GATEWAY_PRIORITY: z.coerce.number().int().default(0),
     GATEWAY_LEASE_TTL_SEC: z.coerce.number().int().min(30).max(600).default(90),
 
