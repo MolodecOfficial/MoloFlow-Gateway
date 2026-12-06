@@ -107,13 +107,18 @@ export function findPythonExecutable(): string | null {
 }
 
 export function normalizePyFileName(rawPath: string, format = 'py'): string {
-    let cleaned = String(rawPath || 'main.py')
+    const cleaned = String(rawPath || 'main.py')
         .trim()
         .replace(/\\/g, '/')
         .replace(/^\.?\/+/, '')
 
+    const base = (cleaned.split('/').pop() || cleaned).toLowerCase()
+    if (format === 'env' || base === '.env' || base.startsWith('.env.') || base.endsWith('.env')) {
+        return cleaned
+    }
+
     if (!/\.[a-z0-9]+$/i.test(cleaned)) {
-        cleaned += `.${format || 'py'}`
+        return `${cleaned}.${format || 'py'}`
     }
     return cleaned
 }

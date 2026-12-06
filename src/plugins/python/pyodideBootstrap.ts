@@ -471,7 +471,42 @@ def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_jso
         ):
             del sys.modules[mod_name]
 
+    import importlib
     importlib.invalidate_caches()
+
+    # Загружаем .env файлы модуля в os.environ (без перезаписи системных MOLO_*)
+    _env_candidates = []
+    for _rf in sorted(written_files):
+        _bn = os.path.basename(_rf).lower()
+        if _bn == ".env" or _bn.startswith(".env.") or _bn.endswith(".env"):
+            _env_candidates.append(_rf)
+    _env_candidates.sort(key=lambda p: (0 if os.path.basename(p).lower() == ".env" else 1, p))
+    for _rf in _env_candidates:
+        try:
+            with open(os.path.join(bot_dir, _rf), "r", encoding="utf-8") as _ef:
+                for _raw_line in _ef:
+                    _line = _raw_line.strip()
+                    if not _line or _line.startswith("#"):
+                        continue
+                    if _line.startswith("export "):
+                        _line = _line[7:].strip()
+                    if "=" not in _line:
+                        continue
+                    _k, _v = _line.split("=", 1)
+                    _k = _k.strip()
+                    if not _k or _k.startswith("MOLO_") or not (_k[0].isalpha() or _k[0] == "_"):
+                        continue
+                    _v = _v.strip()
+                    if len(_v) >= 2 and _v[0] in ("'", '"') and _v[-1] == _v[0]:
+                        _q = _v[0]
+                        _v = _v[1:-1]
+                        if _q == '"':
+                            _v = _v.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t").replace('\\"', '"').replace("\\\\", "\\")
+                    elif " #" in _v:
+                        _v = _v.split(" #", 1)[0].rstrip()
+                    os.environ[_k] = _v
+        except Exception:
+            pass
 
     import moloflow_db
     moloflow_db.db.configure(enterprise_id)

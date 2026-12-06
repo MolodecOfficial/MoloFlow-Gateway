@@ -32,6 +32,7 @@ import {
 } from './python/nativeRunner.js'
 import {INSTANCE_ID, isBotLeader} from './leader.js'
 import {gwEvent, gwLog} from './logger.js'
+import {extractModuleEnv} from './envParser.js'
 
 export {findPythonExecutable} from './python/nativeRunner.js'
 
@@ -557,10 +558,12 @@ export async function startGatewayPythonBot(
                     if (botState.manuallyStopped || activeBots.get(key) !== botState || !isBotLeader()) return
 
                     const spawnStartedAt = Date.now()
+                    const moduleEnv = extractModuleEnv(bundle.files)
                     const child = spawn(pyBin, ['-u', path.join(workDir, '_molo_runner.py')], {
                         cwd: workDir,
                         env: {
                             ...process.env,
+                            ...moduleEnv,
                             PYTHONIOENCODING: 'utf-8',
                             PYTHONUNBUFFERED: '1',
                             PYTHONPATH: depsDir,
@@ -921,10 +924,12 @@ export async function runPythonScriptOnce(
 
             return await new Promise((resolve) => {
                 let stdoutBuf = ''
+                const moduleEnv = extractModuleEnv(bundle.files)
                 const child = spawn(pyBin, ['-u', path.join(workDir, '_molo_runner.py')], {
                     cwd: workDir,
                     env: {
                         ...process.env,
+                        ...moduleEnv,
                         PYTHONIOENCODING: 'utf-8',
                         PYTHONUNBUFFERED: '1',
                         PYTHONPATH: depsDir,

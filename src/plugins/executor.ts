@@ -3,6 +3,7 @@ import vm from 'node:vm'
 import {ObjectId} from 'mongodb'
 import {getTenantDb} from '../database/mongo.js'
 import {executeGatewayMoloDbOp} from '../routes/molodb.js'
+import {extractModuleEnv} from './envParser.js'
 import {
     getGatewayBotStatus,
     isBotPythonCode,
@@ -43,6 +44,7 @@ function createGatewayDbClient(enterpriseId: string) {
 function stripExportsAndImports(rawCode: string): string {
     return rawCode
         .replace(/^\s*import\s+[^;\n]*?from\s+['"][^'"]*['"]\s*;?\s*$/gm, '')
+        .replace(/^\s*import\s+['"][^'"]*['"]\s*;?\s*$/gm, '')
         .replace(/^\s*export\s+default\s+/gm, '')
         .replace(/^\s*export\s+(async\s+function|function|class|const|let|var)/gm, '$1')
         .replace(/^\s*export\s*\{[^}]*\}\s*;?\s*$/gm, '')
@@ -172,6 +174,9 @@ export async function executeTenantEndpointModule(params: {
     }
 
     const code = stripExportsAndImports(rawCode)
+    const moduleEnv = extractModuleEnv(moduleDoc?.files || moduleBundle?.files || [])
+    const sandboxProcess = {env: {...moduleEnv}}
+    const dotenvStub = {config: () => ({parsed: {...moduleEnv}})}
     const db = createGatewayDbClient(enterpriseId)
     const useMoloDb = (name: string) => db(name)
     const noop = () => {}
@@ -179,7 +184,7 @@ export async function executeTenantEndpointModule(params: {
 
     const exportsObj: Record<string, any> = {}
     const wrappedCode = `
-      (async function(exports, module, context, moduleData, console, useLogger, useWindowManager, useNotifications, fetch, Buffer, setTimeout, clearTimeout, db, useMoloDb) {
+      (async function(exports, module, context, moduleData, console, useLogger, useWindowManager, useNotifications, fetch, Buffer, setTimeout, clearTimeout, db, useMoloDb, process, dotenv, env) {
         ${code}
         if (typeof handler === 'function') return await handler(context);
         if (typeof main === 'function') return await main(context);
@@ -205,7 +210,10 @@ export async function executeTenantEndpointModule(params: {
         setTimeout,
         clearTimeout,
         db,
-        useMoloDb
+        useMoloDb,
+        sandboxProcess,
+        dotenvStub,
+        {...moduleEnv}
     )
 
     if (rawResult && typeof rawResult === 'object' && 'body' in rawResult) {
