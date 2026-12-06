@@ -1,9 +1,12 @@
 // src/plugins/executor.ts
+import path from 'node:path'
 import vm from 'node:vm'
+import {createRequire} from 'node:module'
 import {ObjectId} from 'mongodb'
 import {getTenantDb} from '../database/mongo.js'
 import {executeGatewayMoloDbOp} from '../routes/molodb.js'
 import {extractModuleEnv} from './envParser.js'
+import {ensureModuleNpmDeps} from './npmDeps.js'
 import {
     getGatewayBotStatus,
     isBotPythonCode,
@@ -13,6 +16,15 @@ import {
     startGatewayPythonBot,
     stopGatewayPythonBot
 } from './pythonManager.js'
+
+const ALLOWED_NODE_BUILTINS = new Set([
+    'path', 'crypto', 'url', 'util', 'buffer', 'events',
+    'querystring', 'stream', 'http', 'https', 'zlib'
+])
+const BLOCKED_MODULES = new Set([
+    'fs', 'fs/promises', 'child_process', 'cluster', 'worker_threads',
+    'vm', 'module', 'os', 'net', 'dgram', 'tls', 'dns', 'mongoose', 'mongodb'
+])
 
 function createGatewayDbClient(enterpriseId: string) {
     const buildCollectionApi = (dbName: string, colName: string) => {
@@ -41,13 +53,81 @@ function createGatewayDbClient(enterpriseId: string) {
     }
 }
 
-function stripExportsAndImports(rawCode: string): string {
-    return rawCode
-        .replace(/^\s*import\s+[^;\n]*?from\s+['"][^'"]*['"]\s*;?\s*$/gm, '')
-        .replace(/^\s*import\s+['"][^'"]*['"]\s*;?\s*$/gm, '')
-        .replace(/^\s*export\s+default\s+/gm, '')
+export function transformEsmToSandboxCjs(rawCode: string): string {
+    let seq = 0
+    const nextTmp = () => `__molo_imp_${seq++}`
+
+    let out = String(rawCode || '')
+        .replace(
+            /^\s*import\s+[\s\S]*?\s+from\s+['"][^'"]*(composables|useLogger|useNotifications|useWindowManager|useMoloDb)[^'"]*['"]\s*;?/gm,
+            ''
+        )
+        .replace(/^\s*import\s+['"]([^'"]+)['"]\s*;?/gm, (_, mod) => `require(${JSON.stringify(mod)});`)
+        .replace(
+            /^\s*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
+            (_, id, mod) => `const ${id} = require(${JSON.stringify(mod)});`
+        )
+        .replace(
+            /^\s*import\s+([A-Za-z_$][\w$]*)\s*,\s*\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
+            (_, defId, namedRaw, mod) => {
+                const tmp = nextTmp()
+                const named = namedRaw.replace(/\s+as\s+/g, ': ')
+                return `const ${tmp} = require(${JSON.stringify(mod)}); const ${defId} = (${tmp} && ${tmp}.__esModule && 'default' in ${tmp}) ? ${tmp}.default : (${tmp}?.default ?? ${tmp}); const {${named}} = ${tmp};`
+            }
+        )
+        .replace(
+            /^\s*import\s+\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
+            (_, namedRaw, mod) => `const {${namedRaw.replace(/\s+as\s+/g, ': ')}} = require(${JSON.stringify(mod)});`
+        )
+        .replace(
+            /^\s*import\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]\s*;?/gm,
+            (_, defId, mod) => {
+                const tmp = nextTmp()
+                return `const ${tmp} = require(${JSON.stringify(mod)}); const ${defId} = (${tmp} && ${tmp}.__esModule && 'default' in ${tmp}) ? ${tmp}.default : (${tmp}?.default ?? ${tmp});`
+            }
+        )
+        .replace(/^\s*import\s+type\s+[\s\S]*?\s+from\s+['"][^'"]+['"]\s*;?/gm, '')
+
+    out = out
+        .replace(/^\s*export\s+default\s+/gm, 'module.exports.default = ')
         .replace(/^\s*export\s+(async\s+function|function|class|const|let|var)/gm, '$1')
-        .replace(/^\s*export\s*\{[^}]*\}\s*;?\s*$/gm, '')
+        .replace(/^\s*export\s*\{([^}]+)\}\s*;?/gm, (_, body) => {
+            const assigns = body
+                .split(',')
+                .map((s: string) => s.trim())
+                .filter(Boolean)
+                .map((part: string) => {
+                    const m = part.match(/^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/)
+                    if (!m) return ''
+                    const localName = m[1]
+                    const exportName = m[2] || localName
+                    return `exports[${JSON.stringify(exportName)}] = ${localName};`
+                })
+                .filter(Boolean)
+            return assigns.join(' ')
+        })
+
+    return out
+}
+
+function normalizeRelPath(p: string): string {
+    return String(p || '').replace(/\\/g, '/').replace(/^\.?\/+/, '').replace(/\/+/g, '/')
+}
+
+function resolveModuleSubfile(request: string, fromFile: string, files: any[]): any | null {
+    if (!files?.length) return null
+    const baseDir = path.posix.dirname(normalizeRelPath(fromFile || 'index.js'))
+    const joined = normalizeRelPath(path.posix.join(baseDir === '.' ? '' : baseDir, request))
+    const candidates = [
+        joined,
+        `${joined}.js`,
+        `${joined}.ts`,
+        `${joined}.mjs`,
+        `${joined}.json`,
+        `${joined}/index.js`,
+        `${joined}/index.ts`
+    ]
+    return files.find((f: any) => candidates.includes(normalizeRelPath(f?.path || f?.name || ''))) || null
 }
 
 export async function executeTenantEndpointModule(params: {
@@ -157,12 +237,20 @@ export async function executeTenantEndpointModule(params: {
     }
 
     // ── ВЫПОЛНЕНИЕ JS / TS МОДУЛЕЙ ──
+    const moduleFiles: any[] = Array.isArray(moduleDoc?.files)
+        ? moduleDoc.files
+        : (Array.isArray(moduleBundle?.files) ? moduleBundle.files : [])
+
     let rawCode = ''
-    if (file && Array.isArray(moduleDoc?.files)) {
-        const foundFile = moduleDoc.files.find(
+    let entryPath = 'index.js'
+    if (file && moduleFiles.length) {
+        const foundFile = moduleFiles.find(
             (f: any) => f.isServerFile && (f.name === file || f.path === file || f.name === `${file}.ts` || f.name === `${file}.js`)
         )
-        if (foundFile?.code) rawCode = String(foundFile.code)
+        if (foundFile?.code) {
+            rawCode = String(foundFile.code)
+            entryPath = normalizeRelPath(foundFile.path || foundFile.name || 'index.js')
+        }
     }
 
     if (!rawCode && moduleDoc?.code) {
@@ -173,8 +261,13 @@ export async function executeTenantEndpointModule(params: {
         return {executed: false}
     }
 
-    const code = stripExportsAndImports(rawCode)
-    const moduleEnv = extractModuleEnv(moduleDoc?.files || moduleBundle?.files || [])
+    const code = transformEsmToSandboxCjs(rawCode)
+    const depsDir = await ensureModuleNpmDeps(
+        `${enterpriseId}_${moduleId}`,
+        moduleDoc?.dependencies || moduleBundle?.dependencies,
+        false
+    )
+    const moduleEnv = extractModuleEnv(moduleFiles)
     const sandboxProcess = {env: {...moduleEnv}}
     const dotenvStub = {config: () => ({parsed: {...moduleEnv}})}
     const db = createGatewayDbClient(enterpriseId)
@@ -182,23 +275,73 @@ export async function executeTenantEndpointModule(params: {
     const noop = () => {}
     const noopLogger = () => ({addLog: noop, info: noop, success: noop, warn: noop, warning: noop, error: noop, debug: noop})
 
+    const hostRequire = createRequire(import.meta.url)
+    const modRequire = depsDir ? createRequire(path.join(depsDir, 'package.json')) : null
+    const localCache = new Map<string, any>()
+
+    const buildRequire = (currentFile: string) => {
+        const req = (mod: string): any => {
+            const rawMod = String(mod || '').trim()
+            if (rawMod === 'dotenv' || rawMod === 'dotenv/config') return dotenvStub
+
+            if (rawMod.startsWith('./') || rawMod.startsWith('../')) {
+                const sub = resolveModuleSubfile(rawMod, currentFile, moduleFiles)
+                if (!sub) throw new Error(`Файл модуля не найден: ${rawMod}`)
+                const subKey = normalizeRelPath(sub.path || sub.name)
+                if (localCache.has(subKey)) return localCache.get(subKey).exports
+
+                if (sub.format === 'json' || subKey.endsWith('.json')) {
+                    const parsed = JSON.parse(String(sub.code || '{}'))
+                    localCache.set(subKey, {exports: parsed})
+                    return parsed
+                }
+
+                const subMod: {exports: Record<string, any>} = {exports: {}}
+                localCache.set(subKey, subMod)
+                const subCode = transformEsmToSandboxCjs(String(sub.code || ''))
+                const subFn = new vm.Script(`(function(exports, require, module, process, dotenv, env, db, useMoloDb, console, fetch, Buffer) {\n${subCode}\n})`).runInThisContext()
+                subFn(subMod.exports, buildRequire(subKey), subMod, sandboxProcess, dotenvStub, {...moduleEnv}, db, useMoloDb, console, fetch, Buffer)
+                return subMod.exports
+            }
+
+            const cleanMod = rawMod.replace(/^node:/, '')
+            if (BLOCKED_MODULES.has(cleanMod) || rawMod.startsWith('/')) {
+                throw new Error(`Module ${rawMod} is not allowed in gateway sandbox`)
+            }
+            if (ALLOWED_NODE_BUILTINS.has(cleanMod)) {
+                return hostRequire(rawMod)
+            }
+            if (modRequire) {
+                try {
+                    return modRequire(rawMod)
+                } catch (err: any) {
+                    if (err?.code !== 'MODULE_NOT_FOUND') throw err
+                }
+            }
+            return hostRequire(rawMod)
+        }
+        return req
+    }
+
     const exportsObj: Record<string, any> = {}
+    const moduleObj: {exports: any} = {exports: exportsObj}
     const wrappedCode = `
-      (async function(exports, module, context, moduleData, console, useLogger, useWindowManager, useNotifications, fetch, Buffer, setTimeout, clearTimeout, db, useMoloDb, process, dotenv, env) {
+      (async function(exports, require, module, context, moduleData, console, useLogger, useWindowManager, useNotifications, fetch, Buffer, setTimeout, clearTimeout, db, useMoloDb, process, dotenv, env) {
         ${code}
+        const exportedDefault = module.exports && typeof module.exports === 'object' && 'default' in module.exports ? module.exports.default : undefined;
         if (typeof handler === 'function') return await handler(context);
         if (typeof main === 'function') return await main(context);
         if (typeof run === 'function') return await run(context);
-        return exports;
+        if (typeof exportedDefault === 'function') return await exportedDefault(context);
+        return Object.keys(module.exports || {}).length ? module.exports : exports;
       })
     `
 
     const script = new vm.Script(wrappedCode)
-    const fn = script.runInThisContext()
-
-    const rawResult = await fn(
+    let rawResult = await script.runInThisContext()(
         exportsObj,
-        {exports: exportsObj},
+        buildRequire(entryPath),
+        moduleObj,
         context,
         context,
         console,
@@ -215,6 +358,22 @@ export async function executeTenantEndpointModule(params: {
         dotenvStub,
         {...moduleEnv}
     )
+
+    if (typeof Response !== 'undefined' && rawResult instanceof Response) {
+        const text = await rawResult.text()
+        const headers = Object.fromEntries(rawResult.headers.entries())
+        const ct = String(headers['content-type'] || '')
+        let data: any = text
+        if (ct.includes('application/json')) {
+            try { data = JSON.parse(text) } catch {}
+        }
+        return {
+            executed: true,
+            status: rawResult.status,
+            headers,
+            data
+        }
+    }
 
     if (rawResult && typeof rawResult === 'object' && 'body' in rawResult) {
         return {
