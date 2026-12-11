@@ -3,70 +3,69 @@ import cors from '@fastify/cors'
 import {publishRoutes} from './routes/publish.js'
 import {publicRoutes} from './routes/public.js'
 import {molodbRoutes} from './routes/molodb.js'
-import {verifyPublishKey} from './plugins/auth.js'
-import {gwLog} from './plugins/logger.js'
-import {ensureGatewayJsBotsAlive} from './plugins/jsBotManager.js'
-import {ensureGatewayBotsAlive} from './plugins/pythonManager.js'
-import {getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
+import {checkMongoHealth} from './database/mongo.js'
+import {getClusterState, isGatewayLeader} from './plugins/clusterManager.js'
+import {getMemorySnapshot} from './plugins/memoryMonitor.js'
+import {isInitialBootCompleted, listGatewayBotsSummary, triggerBackgroundReconcile,} from './plugins/pythonManager.js'
 
-export async function createApp(options: { allowBotRuntime?: boolean } = {}) {
+export async function createApp() {
     const app = Fastify({
-        logger: false,
+        logger: true,
         bodyLimit: 10 * 1024 * 1024,
-    })
-
-    app.setErrorHandler((error: any, request, reply) => {
-        const status = Number(error?.statusCode) || 500
-        gwLog(
-            status >= 500 ? 'ERROR' : 'WARN',
-            'HTTP',
-            `${request.method} ${request.url} -> ${status}: ${error?.message || error}`
-        )
-        reply.status(status).send({
-            success: false,
-            error: error?.message || 'Internal Server Error',
-        })
     })
 
     await app.register(cors, {
         origin: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-Molo-Key', 'X-Api-Key', 'x-molo-db-token', 'x-gateway-publish-key'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-Molo-Key', 'X-Api-Key', 'x-molo-db-token'],
     })
 
     await app.register(molodbRoutes)
-    await publishRoutes(app, {allowBotRuntime: options.allowBotRuntime !== false})
+    await app.register(publishRoutes)
     await app.register(publicRoutes)
 
-    // Публичный пинг для cron-job.org / UptimeRobot: будит хостинг и в фоне сверяет, что все боты живы
-    app.get('/health', async () => {
-        if (options.allowBotRuntime !== false) {
-            void ensureGatewayBotsAlive()
-            void ensureGatewayJsBotsAlive()
+    app.get('/health', async (_req, reply) => {
+        // Не блокируем HTTP-ответ запуском Pyodide: сверяем ботов в фоне через mutex
+        if (isGatewayLeader()) {
+            triggerBackgroundReconcile()
         }
-        const sup = getSupervisorInfo()
-        return {
-            success: true,
+
+        const [mongo, memory] = await Promise.all([
+            checkMongoHealth(),
+            Promise.resolve(getMemorySnapshot()),
+        ])
+
+        const cluster = getClusterState()
+        const bots = listGatewayBotsSummary()
+        const bootCompleted = isInitialBootCompleted()
+
+        // Честная диагностика статуса: не маскируем падение БД или всех ботов под healthy
+        const hasBotFailure = cluster.role === 'leader' && bootCompleted && bots.total > 0 && bots.running === 0
+        const healthy = mongo.connected && !hasBotFailure && memory.pressure !== 'critical'
+
+        const status = !mongo.connected
+            ? 'db_error'
+            : memory.pressure === 'critical'
+                ? 'memory_critical'
+                : !bootCompleted && cluster.role === 'leader'
+                    ? 'starting'
+                    : hasBotFailure
+                        ? 'degraded'
+                        : 'ok'
+
+        return reply.code(healthy ? 200 : 503).send({
+            success: healthy,
+            status,
             service: 'MoloFlow Gateway',
             uptime: Math.floor(process.uptime()),
-            instance: sup.name,
-            role: sup.role,
-            memory: sup.memory,
-            bots: getCombinedBotsSummary(),
-        }
+            instance: cluster.instanceId,
+            role: cluster.role,
+            cluster,
+            mongo,
+            memory,
+            bots,
+        })
     })
-
-    // Полная диагностика: логи каждого бота, память, события перезапусков (по ключу публикации)
-    const handleDiagnostics = async (request: any, reply: any) => {
-        const key = request.headers['x-gateway-publish-key'] || request.query?.key
-        if (!verifyPublishKey(key)) {
-            return reply.code(401).send({success: false, error: 'Unauthorized'})
-        }
-        return {success: true, ...(await getDiagnosticsReport())}
-    }
-
-    app.get('/health/diagnostics', handleDiagnostics)
-    app.get('/health/cluster', handleDiagnostics)
 
     return app
 }
