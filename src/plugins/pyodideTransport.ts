@@ -6,6 +6,7 @@ export {
     normalizePkgName,
     computeDepsHash,
     getPyodideLockfilePackages,
+    getPyodidePythonVersion,
     clearPyodideResolverCaches,
     resolvePyodideDeps,
     type ResolvedWheel,

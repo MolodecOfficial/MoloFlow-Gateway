@@ -50,6 +50,43 @@ except Exception:
     _ssl_mod.create_default_context = lambda *args, **kwargs: _WasmSSLContext()
     sys.modules["ssl"] = _ssl_mod
 
+# Совместимость с Python 3.13 (PEP 594): audioop, imghdr, sndhdr, aifc, chunk
+_AUDIOOP_SHIM_CODE = (
+    "class error(Exception): pass\n"
+    "def mul(fragment, width, factor): return fragment\n"
+    "def add(fragment1, fragment2, width): return fragment1\n"
+    "def bias(fragment, width, bias): return fragment\n"
+    "def lin2lin(fragment, width, newwidth): return fragment\n"
+    "def ratecv(fragment, width, nchannels, inrate, outrate, state, weightA=1, weightB=0): return (fragment, state)\n"
+    "def tomono(fragment, width, lfactor, rfactor): return fragment\n"
+    "def tostereo(fragment, width, lfactor, rfactor): return fragment\n"
+    "def rms(fragment, width): return 0\n"
+    "def max(fragment, width): return 0\n"
+    "def avg(fragment, width): return 0\n"
+    "def minmax(fragment, width): return (0, 0)\n"
+)
+
+try:
+    import audioop as _audioop_check
+except Exception:
+    _audioop_mod = types.ModuleType("audioop")
+    _audioop_mod.__molo_shim__ = True
+    exec(_AUDIOOP_SHIM_CODE, _audioop_mod.__dict__)
+    sys.modules["audioop"] = _audioop_mod
+
+for _legacy_mod_name in ("imghdr", "sndhdr", "aifc", "chunk"):
+    try:
+        importlib.import_module(_legacy_mod_name)
+    except Exception:
+        _m = types.ModuleType(_legacy_mod_name)
+        _m.__molo_shim__ = True
+        if _legacy_mod_name == "imghdr":
+            _m.what = lambda file, h=None: None
+        elif _legacy_mod_name == "sndhdr":
+            _m.what = lambda filename: None
+            _m.whathdr = lambda filename: None
+        sys.modules[_legacy_mod_name] = _m
+
 _orig_thread_start = threading.Thread.start
 
 
@@ -458,6 +495,9 @@ def _setup_gateway_base(molodb_code, aiohttp_code):
         ),
     }
 
+    if getattr(sys.modules.get("audioop"), "__molo_shim__", False):
+        files_to_write[os.path.join(GATEWAY_SITE_DIR, "audioop.py")] = _AUDIOOP_SHIM_CODE
+
     for file_path, content in files_to_write.items():
         with open(file_path, "w", encoding="utf-8") as fh:
             fh.write(content)
@@ -475,7 +515,6 @@ def _cleanup_bot_sys_path(bot_key):
 
 
 async def _stop_bot_task_async(bot_key):
-    # 1. Мгновенно инвалидируем run_id — любой HTTP/WS-вызов старой копии сразу получит CancelledError
     _ACTIVE_RUN_IDS.pop(bot_key, None)
 
     to_cancel = set()
@@ -484,7 +523,6 @@ async def _stop_bot_task_async(bot_key):
         if task and not task.done():
             to_cancel.add(task)
 
-    # 2. Находим и отменяем ВСЕ дочерние asyncio-задачи этого бота (aiogram polling, discord heartbeat и т.д.)
     try:
         me = asyncio.current_task()
         for t in list(asyncio.all_tasks()):
@@ -535,6 +573,12 @@ def _extract_zip_file_safe(zip_path, target_dir):
 
 def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_json="[]"):
     _cleanup_bot_sys_path(bot_key)
+
+    # Уходим из bot_dir до удаления (обязательно для NODEFS, иначе EBUSY)
+    try:
+        os.chdir("/home/pyodide")
+    except Exception:
+        pass
 
     bot_dir = f"/home/pyodide/bots/{bot_key}"
     if os.path.isdir(bot_dir):
@@ -830,5 +874,9 @@ async def _run_script_once_in_pyodide(
         _CURRENT_BOT_KEY.reset(_tok)
         _CURRENT_RUN_ID.reset(_rtok)
         _cleanup_bot_sys_path(run_key)
+        try:
+            os.chdir("/home/pyodide")
+        except Exception:
+            pass
         shutil.rmtree(f"/home/pyodide/bots/{run_key}", ignore_errors=True)
 `

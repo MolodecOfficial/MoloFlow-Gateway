@@ -20,6 +20,7 @@ import {
     closeBotWebSockets,
     computeDepsHash,
     getPyodideLockfilePackages,
+    getPyodidePythonVersion,
     resolvePyodideDeps,
 } from './pyodideTransport.js'
 import {MOLOFLOW_DB_PY_SOURCE} from './python/moloflowDbSource.js'
@@ -472,11 +473,12 @@ async function stageWheelsInPyodide(
     }
 
     const lockfilePackages = getPyodideLockfilePackages(py)
+    const pyVersion = getPyodidePythonVersion(py)
     const {pyodidePackages, extraWheels} = await resolvePyodideDeps(
         bundle.dependencies,
         bundle.pyodidePackages,
         pushLog,
-        {lockfilePackages}
+        {lockfilePackages, pyVersion, files: bundle.files}
     )
 
     await ensurePyodideNativePackages(py, pyodidePackages, pushLog)

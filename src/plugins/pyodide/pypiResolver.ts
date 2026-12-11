@@ -27,7 +27,6 @@ export const PYODIDE_NATIVE_PACKAGES = new Set([
     'multidict',
     'frozenlist',
     'propcache',
-    'audioop-lts',
     'typing-extensions',
     'annotated-types',
     'typing-inspection',
@@ -40,6 +39,7 @@ export const WASM_BRIDGED_PACKAGES = new Set(['aiohttp'])
 
 export const STDLIB_IGNORED = new Set([
     'moloflow-db',
+    'audioop-lts',
     'sys',
     'os',
     'asyncio',
@@ -91,7 +91,19 @@ export function getPyodideLockfilePackages(py: any): Set<string> {
     return out
 }
 
-// Резолвер pure-Python пакетов с PyPI с дисковым кэшем (без раздувания RAM)
+export function getPyodidePythonVersion(py: any): number[] {
+    try {
+        const raw = py.runPython('import sys; f"{sys.version_info.major}.{sys.version_info.minor}"')
+        const parts = String(raw || '').split('.').map(Number)
+        if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+            return [parts[0], parts[1]]
+        }
+    } catch {
+        // fallback
+    }
+    return [3, 13]
+}
+
 const metaCache = new Map<string, { at: number; data: any }>()
 const WHEEL_CACHE_DIR = path.join(os.tmpdir(), 'moloflow_pypi_wheels')
 const ramWheelFallback = new Map<string, Uint8Array>()
@@ -186,14 +198,25 @@ function satisfiesSpec(verStr: string, spec: string): boolean {
         .every(clause => satisfiesClause(ver, clause))
 }
 
-function shouldSkipMarker(markerRaw: string, pyVersion: number[] = [3, 12]): boolean {
+function shouldSkipMarker(
+    markerRaw: string,
+    pyVersion: number[] = [3, 13],
+    activeExtras: Set<string> = new Set()
+): boolean {
     const marker = markerRaw.toLowerCase().trim()
     if (!marker) {
         return false
     }
-    if (/\bextra\s*(?:==|in\b)/.test(marker)) {
+
+    // Если маркер требует extra — включаем только если этот extra явно запрошен пользователем
+    const extraMatch = marker.match(/\bextra\s*==\s*['"]([^'"]+)['"]/)
+    if (extraMatch) {
+        const reqExtra = normalizePkgName(extraMatch[1])
+        if (!activeExtras.has(reqExtra)) return true
+    } else if (/\bextra\s+in\b/.test(marker)) {
         return true
     }
+
     if (/(?:sys_platform|platform_system|os_name)\s*==\s*['"](?:win32|cygwin|windows|nt|darwin|freebsd|sunos)['"]/.test(marker)) {
         return true
     }
@@ -225,15 +248,28 @@ function shouldSkipMarker(markerRaw: string, pyVersion: number[] = [3, 12]): boo
     return false
 }
 
-function parseRequiresDist(raw: string, pyVersion: number[]): { name: string; spec: string } | null {
+function splitNameAndExtras(rawName: string): { name: string; extras: string[] } {
+    const m = String(rawName || '').trim().match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([^\]]*)\])?/)
+    if (!m) return {name: normalizePkgName(rawName), extras: []}
+    const extras = m[2]
+        ? m[2].split(',').map(e => normalizePkgName(e)).filter(Boolean)
+        : []
+    return {name: normalizePkgName(m[1]), extras}
+}
+
+function parseRequiresDist(
+    raw: string,
+    pyVersion: number[],
+    activeExtras: Set<string>
+): { name: string; spec: string; extras: string[] } | null {
     const [depPart, markerPart] = String(raw || '').split(';')
-    if (markerPart && shouldSkipMarker(markerPart, pyVersion)) {
+    if (markerPart && shouldSkipMarker(markerPart, pyVersion, activeExtras)) {
         return null
     }
 
     const match = (depPart || '')
         .trim()
-        .match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(?:\(([^)]*)\)|(.*))?$/)
+        .match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[([^\]]*)\])?\s*(?:\(([^)]*)\)|(.*))?$/)
 
     if (!match) {
         return null
@@ -244,10 +280,36 @@ function parseRequiresDist(raw: string, pyVersion: number[]): { name: string; sp
         return null
     }
 
+    const extras = match[2]
+        ? match[2].split(',').map(e => normalizePkgName(e)).filter(Boolean)
+        : []
+
     return {
         name,
-        spec: String(match[2] ?? match[3] ?? '').trim(),
+        spec: String(match[3] ?? match[4] ?? '').trim(),
+        extras,
     }
+}
+
+export function extractRequirementsFromFiles(
+    files?: Array<{ path?: string; name?: string; code?: string }> | null
+): Record<string, string> {
+    const out: Record<string, string> = {}
+    if (!Array.isArray(files)) return out
+
+    for (const f of files) {
+        const base = String(f?.path || f?.name || '').replace(/\\/g, '/').split('/').pop()?.toLowerCase()
+        if (base !== 'requirements.txt') continue
+        for (const rawLine of String(f?.code || '').split(/\r?\n/)) {
+            const line = rawLine.replace(/\s+#.*$/, '').trim()
+            if (!line || line.startsWith('#') || line.startsWith('-')) continue
+            const m = line.match(/^([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?)\s*(.*)$/)
+            if (m) {
+                out[m[1].trim()] = (m[2] || 'latest').trim()
+            }
+        }
+    }
+    return out
 }
 
 async function fetchPypiMeta(pkgName: string, exactVersion?: string): Promise<any | null> {
@@ -265,7 +327,7 @@ async function fetchPypiMeta(pkgName: string, exactVersion?: string): Promise<an
 
     try {
         const res = await fetch(url, {
-            headers: {'User-Agent': 'MoloFlow-Gateway/2.1'},
+            headers: {'User-Agent': 'MoloFlow-Gateway/2.2'},
             signal: AbortSignal.timeout(12000),
         })
         if (!res.ok) {
@@ -341,7 +403,7 @@ async function fetchWheelBytes(filename: string, url: string): Promise<Uint8Arra
     }
 
     const res = await fetch(url, {
-        headers: {'User-Agent': 'MoloFlow-Gateway/2.1'},
+        headers: {'User-Agent': 'MoloFlow-Gateway/2.2'},
         signal: AbortSignal.timeout(30000),
     })
     if (!res.ok) {
@@ -383,23 +445,35 @@ export async function resolvePyodideDeps(
     options?: {
         pyVersion?: number[]
         lockfilePackages?: Set<string>
+        files?: Array<{ path?: string; name?: string; code?: string }>
     }
 ): Promise<{
     pyodidePackages: string[]
     extraWheels: ResolvedWheel[]
 }> {
-    const pyVersion = options?.pyVersion || [3, 12]
+    const pyVersion = options?.pyVersion || [3, 13]
     const lockfile = options?.lockfilePackages || new Set<string>()
     const pyodidePkgs = new Set<string>(
-        (preResolvedPyodidePkgs || []).map(normalizePkgName).filter(Boolean)
+        (preResolvedPyodidePkgs || [])
+            .map(normalizePkgName)
+            .filter(p => p && !STDLIB_IGNORED.has(p))
     )
     const extraWheels: ResolvedWheel[] = []
 
-    const queue = Object.entries(deps || {})
-        .map(([key, val]) => ({
-            name: normalizePkgName(key),
-            spec: String(val || 'latest').trim(),
-        }))
+    const mergedDeps: Record<string, string> = {
+        ...extractRequirementsFromFiles(options?.files),
+        ...(deps || {}),
+    }
+
+    const queue = Object.entries(mergedDeps)
+        .map(([rawKey, val]) => {
+            const {name, extras} = splitNameAndExtras(rawKey)
+            return {
+                name,
+                spec: String(val || 'latest').trim(),
+                extras,
+            }
+        })
         .filter(item => item.name && !STDLIB_IGNORED.has(item.name))
 
     if (!queue.length) {
@@ -409,16 +483,18 @@ export async function resolvePyodideDeps(
         }
     }
 
-    pushLog(`[Gateway] Подготовка зависимостей: ${queue.map(item => item.name).join(', ')}...`)
+    pushLog(`[Gateway] Подготовка зависимостей (Python ${pyVersion.join('.')}): ${queue.map(item => item.name).join(', ')}...`)
 
     const visited = new Set<string>()
 
-    while (queue.length > 0 && visited.size < 80) {
+    while (queue.length > 0 && visited.size < 100) {
         const current = queue.shift()!
         if (visited.has(current.name)) {
             continue
         }
         visited.add(current.name)
+
+        const activeExtras = new Set(current.extras || [])
 
         if (WASM_BRIDGED_PACKAGES.has(current.name)) {
             const bridgedMeta = await fetchPypiMeta(current.name)
@@ -427,7 +503,7 @@ export async function resolvePyodideDeps(
                     ? bridgedMeta.info.requires_dist
                     : []
                 for (const reqRaw of bridgedDist) {
-                    const parsed = parseRequiresDist(reqRaw, pyVersion)
+                    const parsed = parseRequiresDist(reqRaw, pyVersion, activeExtras)
                     if (parsed && !visited.has(parsed.name)) {
                         queue.push(parsed)
                     }
@@ -478,13 +554,16 @@ export async function resolvePyodideDeps(
             if (lockfile.has(current.name) || PYODIDE_NATIVE_PACKAGES.has(current.name)) {
                 pyodidePkgs.add(current.name)
             } else {
-                pushLog(`[Gateway] Пропуск нативного пакета «${current.name}» (нет pure-Python wheel и нет в Pyodide WASM)`)
+                pushLog(
+                    `[Gateway] Пропуск нативного пакета «${current.name}» в Pyodide WASM ` +
+                    `(для C/Rust-пакетов нужен деплой с Dockerfile / native-python)`
+                )
             }
             continue
         }
 
         for (const reqRaw of requiresDist) {
-            const parsed = parseRequiresDist(reqRaw, pyVersion)
+            const parsed = parseRequiresDist(reqRaw, pyVersion, activeExtras)
             if (parsed && !visited.has(parsed.name)) {
                 queue.push(parsed)
             }
