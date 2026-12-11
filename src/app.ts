@@ -1,14 +1,23 @@
+// src/app.ts
 import Fastify from 'fastify'
 import cors from '@fastify/cors'
-import {publishRoutes} from './routes/publish.js'
-import {publicRoutes} from './routes/public.js'
-import {molodbRoutes} from './routes/molodb.js'
 import {checkMongoHealth} from './database/mongo.js'
-import {getClusterState, isGatewayLeader} from './plugins/clusterManager.js'
-import {getMemorySnapshot} from './plugins/memoryMonitor.js'
-import {isInitialBootCompleted, listGatewayBotsSummary, triggerBackgroundReconcile,} from './plugins/pythonManager.js'
+import {verifyPublishKey} from './plugins/auth.js'
+import {ensureGatewayJsBotsAlive} from './plugins/jsBotManager.js'
+import {isBotLeader} from './plugins/leader.js'
+import {isInitialBootCompleted, triggerBackgroundReconcile} from './plugins/pythonManager.js'
+import {getCombinedBotsSummary, getDiagnosticsReport, getSupervisorInfo} from './plugins/supervisor.js'
+import {molodbRoutes} from './routes/molodb.js'
+import {publicRoutes} from './routes/public.js'
+import {publishRoutes} from './routes/publish.js'
 
-export async function createApp() {
+export interface CreateAppOptions {
+    allowBotRuntime?: boolean
+}
+
+export async function createApp(options: CreateAppOptions = {}) {
+    const allowBotRuntime = options.allowBotRuntime !== false
+
     const app = Fastify({
         logger: true,
         bodyLimit: 10 * 1024 * 1024,
@@ -21,33 +30,37 @@ export async function createApp() {
     })
 
     await app.register(molodbRoutes)
-    await app.register(publishRoutes)
+    await app.register(publishRoutes, {allowBotRuntime})
     await app.register(publicRoutes)
 
     app.get('/health', async (_req, reply) => {
-        // Не блокируем HTTP-ответ запуском Pyodide: сверяем ботов в фоне через mutex
-        if (isGatewayLeader()) {
+        if (allowBotRuntime && isBotLeader()) {
             triggerBackgroundReconcile()
+            void ensureGatewayJsBotsAlive(false)
         }
 
-        const [mongo, memory] = await Promise.all([
-            checkMongoHealth(),
-            Promise.resolve(getMemorySnapshot()),
-        ])
-
-        const cluster = getClusterState()
-        const bots = listGatewayBotsSummary()
+        const mongo = await checkMongoHealth()
+        const supervisor = getSupervisorInfo()
+        const bots = getCombinedBotsSummary()
         const bootCompleted = isInitialBootCompleted()
 
-        // Честная диагностика статуса: не маскируем падение БД или всех ботов под healthy
-        const hasBotFailure = cluster.role === 'leader' && bootCompleted && bots.total > 0 && bots.running === 0
-        const healthy = mongo.connected && !hasBotFailure && memory.pressure !== 'critical'
+        const hasBotFailure =
+            allowBotRuntime &&
+            supervisor.role === 'leader' &&
+            bootCompleted &&
+            bots.total > 0 &&
+            bots.running === 0 &&
+            bots.starting === 0
+
+        const memUsage = supervisor.memory.usagePercent ?? 0
+        const memCritical = memUsage >= 97
+        const healthy = mongo.connected && !hasBotFailure && !memCritical
 
         const status = !mongo.connected
             ? 'db_error'
-            : memory.pressure === 'critical'
+            : memCritical
                 ? 'memory_critical'
-                : !bootCompleted && cluster.role === 'leader'
+                : allowBotRuntime && !bootCompleted && supervisor.role === 'leader'
                     ? 'starting'
                     : hasBotFailure
                         ? 'degraded'
@@ -58,13 +71,23 @@ export async function createApp() {
             status,
             service: 'MoloFlow Gateway',
             uptime: Math.floor(process.uptime()),
-            instance: cluster.instanceId,
-            role: cluster.role,
-            cluster,
+            instance: supervisor.instanceId,
+            role: supervisor.role,
+            supervisor,
             mongo,
-            memory,
             bots,
         })
+    })
+
+    app.get('/health/diagnostics', async (request, reply) => {
+        const token = request.headers['x-gateway-publish-key']
+        if (!verifyPublishKey(token)) {
+            return reply.code(401).send({success: false, error: 'Unauthorized'})
+        }
+        return {
+            success: true,
+            ...(await getDiagnosticsReport()),
+        }
     })
 
     return app

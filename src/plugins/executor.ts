@@ -3,7 +3,7 @@ import vm from 'node:vm'
 import {ObjectId} from 'mongodb'
 import {getTenantDb} from '../database/mongo.js'
 import {executeGatewayMoloDbOp} from '../routes/molodb.js'
-import {isGatewayLeader} from './clusterManager.js'
+import {isBotLeader} from './leader.js'
 import {
     getGatewayBotStatus,
     isBotPythonCode,
@@ -11,7 +11,7 @@ import {
     mergeBundleWithVendor,
     runPythonScriptOnce,
     startGatewayPythonBot,
-    stopGatewayPythonBot
+    stopGatewayPythonBot,
 } from './pythonManager.js'
 
 const stripSuccess = ({success, ...rest}: any) => rest
@@ -108,7 +108,7 @@ export async function executeTenantEndpointModule(params: {
             }
 
             if (action === 'restart') {
-                if (!isGatewayLeader()) {
+                if (!isBotLeader()) {
                     return {executed: true, status: 503, data: {error: 'Gateway node is in standby mode'}}
                 }
                 const st = await startGatewayPythonBot(bundle, slug || bundle.fileName, file, {isRestart: true})
@@ -121,7 +121,7 @@ export async function executeTenantEndpointModule(params: {
 
             let status = getGatewayBotStatus(enterpriseId, moduleId)
             if (!status || !status.running) {
-                if (!isGatewayLeader()) {
+                if (!isBotLeader()) {
                     return {executed: true, status: 503, data: {error: 'Gateway node is in standby mode'}}
                 }
                 await startGatewayPythonBot(bundle, slug || bundle.fileName, file)
@@ -138,7 +138,6 @@ export async function executeTenantEndpointModule(params: {
             }
         }
 
-        // Обычный запрос-ответный Python-скрипт
         const pyRes = await runPythonScriptOnce(bundle, context, file)
         if (!pyRes.ok) {
             return {
