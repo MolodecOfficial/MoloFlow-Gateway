@@ -448,7 +448,6 @@ def _to_url_obj(raw_url: str):
 
 
 def _resolve_active_context():
-    """Возвращает (bot_key, run_id) текущей задачи и кидает CancelledError, если задача устарела."""
     curr_bot_key = ""
     curr_run_id = ""
     main_mod = sys.modules.get("__main__")

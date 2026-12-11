@@ -207,8 +207,6 @@ _BOT_ENVS = {}
 
 
 class _ScopedEnviron:
-    """Изолирует .env переменные каждого запущенного в Pyodide бота по _CURRENT_BOT_KEY."""
-
     def __init__(self, base):
         self._base = base
 
@@ -574,7 +572,6 @@ def _extract_zip_file_safe(zip_path, target_dir):
 def _prepare_bot_workspace(bot_key, enterprise_id, files_json, wheel_entries_json="[]"):
     _cleanup_bot_sys_path(bot_key)
 
-    # Уходим из bot_dir до удаления (обязательно для NODEFS, иначе EBUSY)
     try:
         os.chdir("/home/pyodide")
     except Exception:

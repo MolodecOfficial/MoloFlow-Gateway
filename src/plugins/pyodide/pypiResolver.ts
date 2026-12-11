@@ -208,7 +208,6 @@ function shouldSkipMarker(
         return false
     }
 
-    // Если маркер требует extra — включаем только если этот extra явно запрошен пользователем
     const extraMatch = marker.match(/\bextra\s*==\s*['"]([^'"]+)['"]/)
     if (extraMatch) {
         const reqExtra = normalizePkgName(extraMatch[1])

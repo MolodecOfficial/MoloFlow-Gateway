@@ -62,8 +62,6 @@ export async function authorizeEndpoint(
 
     let endpoint: any = null
 
-    // 1. Сначала проверяем живую коллекцию molo_endpoints в базе предприятия molo_ent_<id>,
-    // чтобы всегда видеть актуальный moduleId, file, keyHash и настройки.
     if (lookup.enterpriseId && lookup.slug) {
         try {
             const tenantDb = await getTenantDb(lookup.enterpriseId)
@@ -88,11 +86,10 @@ export async function authorizeEndpoint(
                 }
             }
         } catch {
-            // Если база предприятия недоступна, переходим к коллекции gateway_endpoints
+            // fallback to gateway_endpoints
         }
     }
 
-    // 2. Дополняем или ищем в глобальной коллекции gateway_endpoints
     const query: Record<string, any> = {enabled: true}
     if (lookup.enterpriseId && lookup.slug) {
         query.enterpriseId = lookup.enterpriseId

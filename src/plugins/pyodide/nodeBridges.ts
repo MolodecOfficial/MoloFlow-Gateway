@@ -103,9 +103,6 @@ async function resolveWebSocketCtor(): Promise<{ ctor: any; isNodeWs: boolean } 
     return null
 }
 
-/**
- * Подключает Node.js сетевые мосты (fetch + WebSocket) к экземпляру Pyodide.
- */
 export function attachNodeNetworkBridges(
     py: any,
     onBotActivity?: (botKey: string) => void,
@@ -142,7 +139,7 @@ export function attachNodeNetworkBridges(
             }
 
             if (!Object.keys(headers).some(k => k.toLowerCase() === 'user-agent')) {
-                headers['User-Agent'] = 'MoloFlow-Gateway/2.1'
+                headers['User-Agent'] = 'MoloFlow-Gateway/2.2'
             }
 
             let body: any = undefined

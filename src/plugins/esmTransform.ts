@@ -11,10 +11,6 @@ export const BLOCKED_MODULES = new Set([
     'vm', 'module', 'os', 'net', 'dgram', 'tls', 'dns', 'mongoose', 'mongodb'
 ])
 
-/**
- * Преобразует базовый ESM-синтаксис (import/export) в CommonJS
- * для исполнения в песочнице и изолированных worker_threads.
- */
 export function transformEsmToSandboxCjs(rawCode: string): string {
     let seq = 0
     const nextTmp = () => `__molo_imp_${seq++}`

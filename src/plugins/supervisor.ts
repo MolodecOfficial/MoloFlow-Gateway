@@ -1,12 +1,14 @@
 // src/plugins/supervisor.ts
-// Внутренний супервизор MoloFlow Gateway:
-//  - Проверяет живые задачи/процессы ботов в памяти каждые 20с (0 запросов в БД).
-//  - Определяет реальный лимит RAM контейнера (cgroup v1/v2).
-//  - Для Pyodide НЕ убивает и НЕ пересоздаёт WASM-инстанс (чистит память на месте через trimPyodideMemory).
-//  - Для нативного Python при нехватке RAM перезапускает самый тяжёлый процесс бота.
 import nodeFs from 'node:fs'
 import {env} from '../config/env.js'
-import {getClusterLeaseDoc, INSTANCE_ID, isBotLeader, releaseLease, setBotLeader, startClusterLeaseLoop} from './leader.js'
+import {
+    getClusterLeaseDoc,
+    INSTANCE_ID,
+    isBotLeader,
+    releaseLease,
+    setBotLeader,
+    startClusterLeaseLoop
+} from './leader.js'
 import {getInstanceLabel, getRecentDbEvents, getRecentGatewayLogs, gwEvent, gwLog} from './logger.js'
 import {
     ensureGatewayJsBotsAlive,
@@ -96,7 +98,6 @@ async function watchdogTick() {
         const limitMb = mem.limitMb
         if (!limitMb || limitMb <= 0) return
 
-        // Pyodide на 512 МБ занимает ~88-90% штатно — тревогу бьём только от 94%, а не от 82%
         const warnRatio = usesPyodide ? 0.94 : 0.85
         const critRatio = usesPyodide ? 0.97 : 0.92
         const ratio = mem.totalRssMb / limitMb
@@ -111,7 +112,6 @@ async function watchdogTick() {
             lastMemoryReliefAt = now
 
             if (usesPyodide) {
-                // Чистим Python GC + V8 GC + временные архивы НА МЕСТЕ без перезапуска бота
                 await trimPyodideMemory()
                 const after = getMemorySnapshot(childrenRssMb)
                 if (after.limitMb && after.totalRssMb / after.limitMb >= warnRatio) {

@@ -1,11 +1,4 @@
 // src/plugins/logger.ts
-//
-// Единый логгер MoloFlow Gateway:
-//  - Читаемый вывод в консоль хостинга с временем, уровнем и источником ([Gateway], [Bot:slug]).
-//  - Кольцевой буфер последних записей в памяти для быстрой диагностики по /health/diagnostics.
-//  - Запись в MongoDB (gateway_events) ТОЛЬКО значимых событий жизненного цикла
-//    (старт/стоп шлюза, падение/автоподъём бота, превышение памяти) с защитой от спама и автоочисткой (TTL 7 дней).
-//  - Опциональные уведомления в Telegram с антифлудом.
 import os from 'node:os'
 import {env} from '../config/env.js'
 import {connectDatabase} from '../database/mongo.js'
@@ -26,12 +19,9 @@ const INSTANCE_NAME = env.GATEWAY_INSTANCE_NAME || os.hostname()
 const RING_LIMIT = 250
 const recentLogs: GatewayLogEntry[] = []
 
-// Антиспам для записи событий в БД: не чаще 1 одинакового ключа в 15с и не более 12 записей в минуту суммарно
 const dbKeyLastAt = new Map<string, number>()
 const dbWriteTimestamps: number[] = []
 let dbIndexReady = false
-
-// Антиспам для Telegram-алертов
 const alertKeyLastAt = new Map<string, number>()
 
 function formatTime(date = new Date()): string {
@@ -54,7 +44,6 @@ export function getRecentGatewayLogs(limit = 100): GatewayLogEntry[] {
     return recentLogs.slice(-Math.max(1, Math.min(limit, RING_LIMIT)))
 }
 
-/** Обычный лог в консоль + кольцевой буфер в RAM (БЕЗ записи в БД). */
 export function gwLog(
     level: LogLevel,
     scope: string,
@@ -129,10 +118,6 @@ function canWriteDbEvent(dedupKey: string): boolean {
     return true
 }
 
-/**
- * Значимое событие жизненного цикла (старт/стоп шлюза, падение/автоподъём бота, лимит памяти).
- * Пишется в консоль, в буфер RAM и (с защитой от спама) одной компактной записью в gateway_events.
- */
 export function gwEvent(params: {
     level: LogLevel
     scope: string
@@ -161,7 +146,7 @@ export function gwEvent(params: {
                     ...(meta ? {meta} : {}),
                 })
             } catch {
-                // Ошибка записи лога никогда не должна ронять шлюз
+                // ignore
             }
         })()
     }

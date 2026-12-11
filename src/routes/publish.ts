@@ -1,3 +1,4 @@
+// src/routes/publish.ts
 import type {FastifyInstance} from 'fastify'
 import {type GatewayModuleBundle, getEndpoints} from '../database/mongo.js'
 import {hashKey, verifyPublishKey} from '../plugins/auth.js'

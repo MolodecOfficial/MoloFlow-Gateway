@@ -34,7 +34,6 @@ import {
 } from './python/nativeRunner.js'
 import {GATEWAY_PYODIDE_BOOTSTRAP} from './python/pyodideBootstrap.js'
 
-// Защита от EACCES на read-only корневых ФС контейнеров
 try {
     const origPromisesWriteFile = nodeFs.promises.writeFile
     // @ts-ignore
@@ -86,9 +85,9 @@ let pyodideInstancePromise: Promise<any> | null = null
 let hotReloadStarted = false
 let selfPingStarted = false
 let aliveCheckInFlight: Promise<{
-    checked: number;
-    revived: number;
-    stalled: number;
+    checked: number
+    revived: number
+    stalled: number
     skippedReason?: string
 }> | null = null
 let lastAliveCheckAt = 0
@@ -217,9 +216,6 @@ function nextBackoffMs(attempt: number): number {
     return steps[Math.min(Math.max(attempt - 1, 0), steps.length - 1)]
 }
 
-// ---------------------------------------------------------------------------
-// Распределённые блокировки ботов в MongoDB (для кластерного режима)
-// ---------------------------------------------------------------------------
 async function acquireBotLock(key: string, runId: string) {
     if (!env.GATEWAY_CLUSTER_MODE) return
     try {
@@ -325,9 +321,6 @@ function scheduleBotRevive(
     reviveTimers.set(key, timer)
 }
 
-// ---------------------------------------------------------------------------
-// Инициализация Pyodide + NODEFS (/home/pyodide/bots -> диск /tmp)
-// ---------------------------------------------------------------------------
 async function getGatewayPyodide() {
     if (!pyodideInstancePromise) {
         pyodideInstancePromise = (async () => {
@@ -342,7 +335,6 @@ async function getGatewayPyodide() {
             const {loadPyodide} = await import('pyodide')
             const py = await loadPyodide({packageCacheDir: cacheDir})
 
-            // Монтируем /home/pyodide/bots на диск контейнера через NODEFS, чтобы site-packages не съедали WASM RAM
             try {
                 py.FS.mkdirTree('/home/pyodide/bots')
                 py.FS.mount(py.FS.filesystems.NODEFS, {root: hostBotsDir}, '/home/pyodide/bots')
@@ -494,9 +486,6 @@ async function stageWheelsInPyodide(
     return entries
 }
 
-// ---------------------------------------------------------------------------
-// Запуск, остановка и перезапуск Python-ботов
-// ---------------------------------------------------------------------------
 export async function startGatewayPythonBot(
     bundle: GatewayModuleBundle,
     slug: string,
@@ -645,7 +634,6 @@ export async function startGatewayPythonBot(
                 const {entryFile, files} = buildFilesPayload(bundle, entryOverride)
                 const wheelEntries = await stageWheelsInPyodide(py, bundle, m => pushBotLog(bot, m))
 
-                // Уходим из каталога бота до очистки, чтобы избежать EBUSY на NODEFS
                 try {
                     py.runPython('import os; os.chdir("/home/pyodide")')
                 } catch {
@@ -889,9 +877,6 @@ export async function runPythonScriptOnce(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Статусы, память, watchdog и сверка списка ботов (экспорты для supervisor.ts / publish.ts)
-// ---------------------------------------------------------------------------
 export function getGatewayBotStatus(enterpriseId: string, moduleId: string) {
     const bot = activeBots.get(botKey(enterpriseId, moduleId))
     if (!bot) return null
@@ -1189,7 +1174,7 @@ export function startGatewayKeepAlive(publicUrl?: string) {
     setInterval(async () => {
         try {
             await fetch(`${cleanUrl}/health`, {
-                headers: {'User-Agent': 'MoloFlow-KeepAlive/2.1'},
+                headers: {'User-Agent': 'MoloFlow-KeepAlive/2.2'},
                 signal: AbortSignal.timeout(10_000),
             })
         } catch {

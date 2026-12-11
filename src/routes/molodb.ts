@@ -231,7 +231,6 @@ export async function executeGatewayMoloDbOp(
     const limit = Math.min(Math.max(Number(body?.limit) || 50, 1), 10000)
     const skip = Math.max(Number(body?.skip) || 0, 0)
 
-    // 1. База справочников (directories)
     if (dbName === 'directories') {
         const isDefs = cleanCol === 'directory_definitions'
         const isDepts = cleanCol === 'directory_departments'
@@ -405,7 +404,6 @@ export async function executeGatewayMoloDbOp(
         }
     }
 
-    // 2. Пространство файлов (db('workspace')) — только чтение
     if (dbName === 'workspace' && ['workspace_documents', 'workspace_folders', 'workspace_versions'].includes(cleanCol)) {
         const collection = tenantDb.collection(cleanCol)
         const filter: Record<string, any> = {...(body?.filter || {})}
@@ -423,7 +421,6 @@ export async function executeGatewayMoloDbOp(
         }
     }
 
-    // 3. Системная коллекция модулей (db('company').modules) — только чтение
     if (dbName === 'company' && cleanCol === 'modules') {
         const collection = tenantDb.collection('modules')
         const filter: Record<string, any> = {...(body?.filter || {})}
@@ -441,7 +438,6 @@ export async function executeGatewayMoloDbOp(
         }
     }
 
-    // 4. Пользовательские базы MoloDB (molo_records)
     const recordsCol = tenantDb.collection('molo_records')
     const baseFilter: Record<string, any> = {
         enterpriseId: cleanEntId,

@@ -1,6 +1,6 @@
 // src/plugins/python/nativeRunner.ts
 // Полноценный запуск Python-модулей и ботов через нативный Python 3 + изолированный pip на каждый модуль.
-import {type ChildProcessWithoutNullStreams, spawnSync} from 'node:child_process'
+import {type ChildProcessWithoutNullStreams, spawn, spawnSync} from 'node:child_process'
 import crypto from 'node:crypto'
 import nodeFs from 'node:fs'
 import fs from 'node:fs/promises'
@@ -106,7 +106,7 @@ export function findPythonExecutable(): string | null {
                 return cmd
             }
         } catch {
-            // пробуем следующий бинарник
+            // next candidate
         }
     }
 
@@ -132,7 +132,7 @@ export function normalizePyFileName(rawPath: string, format = 'py'): string {
     }
 
     if (!/\.[a-z0-9]+$/i.test(cleaned)) {
-        return `${cleaned}.${format \vert{}\vert{} 'py'}`
+        return `${cleaned}.${format || 'py'}`
     }
     return cleaned
 }
@@ -140,100 +140,40 @@ export function normalizePyFileName(rawPath: string, format = 'py'): string {
 export async function prepareNativeWorkspace(bundle: GatewayModuleBundle, entryOverride?: string) {
     const baseDir = path.join(os.tmpdir(), 'moloflow_gateway_py', `${bundle.enterpriseId}_${bundle.moduleId}`)
     await fs.mkdir(baseDir, {recursive: true})
-    const mainFileName = normalizePyFileName(bundle.fileName \vert
-    {
-    }\vert
-    {
-    }
-    'main', 'py'
-)
-    await fs.writeFile(path.join(baseDir, mainFileName), bundle.code \vert
-    {
-    }\vert
-    {
-    }
-    '', 'utf8'
-)
+
+    const mainFileName = normalizePyFileName(bundle.fileName || 'main', 'py')
+    await fs.writeFile(path.join(baseDir, mainFileName), bundle.code || '', 'utf8')
     if (mainFileName !== 'main.py') {
-        await fs.writeFile(path.join(baseDir, 'main.py'), bundle.code \vert
-        {
-        }\vert
-        {
-        }
-        '', 'utf8'
-    )
+        await fs.writeFile(path.join(baseDir, 'main.py'), bundle.code || '', 'utf8')
     }
-    for (const file of bundle.files \
-    vert
-    {
-    }\vert
-    {
-    }
-    []
-)
-    {
-        const rel = normalizePyFileName(file.path \vert
-        {
-        }\vert
-        {
-        }
-        file.name, file.format \vert
-        {
-        }\vert
-        {
-        }
-        'py'
-    )
+
+    for (const file of bundle.files || []) {
+        const rel = normalizePyFileName(file.path || file.name, file.format || 'py')
         if (rel.includes('..')) {
             continue
         }
         const fullPath = path.join(baseDir, rel)
         await fs.mkdir(path.dirname(fullPath), {recursive: true})
-        await fs.writeFile(fullPath, file.code \vert
-        {
-        }\vert
-        {
-        }
-        '', 'utf8'
-    )
+        await fs.writeFile(fullPath, file.code || '', 'utf8')
     }
+
     await fs.writeFile(path.join(baseDir, 'moloflow_db.py'), MOLOFLOW_DB_PY_SOURCE, 'utf8')
     await fs.writeFile(path.join(baseDir, '_molo_runner.py'), PY_RUNNER_WRAPPER, 'utf8')
+
     const entryFile = entryOverride ? normalizePyFileName(entryOverride, 'py') : mainFileName
     return {workDir: baseDir, entryFile}
 }
 
-function buildNativePipSpecs(deps: Record<string, string> \vert
-{
-}
-Map<string, string> \vert
-{
-}
-undefined \vert
-{
-}
-null, requirementsTxtPath ? : string
-):
-string[]
-{
+function buildNativePipSpecs(
+    deps: Record<string, string> | Map<string, string> | undefined | null,
+    requirementsTxtPath?: string
+): string[] {
     const specs: string[] = []
     const seen = new Set<string>()
+
     const addSpec = (rawSpec: string) => {
         const clean = rawSpec.trim()
-        if (!clean \
-        vert
-        {
-        }\vert
-        {
-        }
-        clean.startsWith('#') \vert
-        {
-        }\vert
-        {
-        }
-        clean.startsWith('-')
-    )
-        return
+        if (!clean || clean.startsWith('#') || clean.startsWith('-')) return
         const baseNameMatch = clean.match(/^([A-Za-z0-9._-]+)/)
         const baseName = baseNameMatch ? normalizePkgName(baseNameMatch[1]) : ''
         if (baseName && STDLIB_IGNORED.has(baseName)) return
@@ -242,46 +182,20 @@ string[]
             specs.push(clean)
         }
     }
+
     if (deps) {
         const entries = deps instanceof Map ? Array.from(deps.entries()) : Object.entries(deps)
         for (const [rawPkg, rawVer] of entries) {
-            const pkg = String(rawPkg \vert
-            {
-            }\vert
-            {
-            }
-            ''
-        ).
-            trim()
+            const pkg = String(rawPkg || '').trim()
             if (!pkg) continue
+
             const baseMatch = pkg.match(/^([A-Za-z0-9._-]+)/)
             if (baseMatch && STDLIB_IGNORED.has(normalizePkgName(baseMatch[1]))) continue
-            const ver = String(rawVer \vert
-            {
-            }\vert
-            {
-            }
-            ''
-        ).
-            trim()
-            if (!ver \
-            vert
-            {
-            }\vert
-            {
-            }
-            ver === 'latest' \vert
-            {
-            }\vert
-            {
-            }
-            ver === '*'
-        )
-            {
+
+            const ver = String(rawVer || '').trim()
+            if (!ver || ver === 'latest' || ver === '*') {
                 addSpec(pkg)
-            }
-        else
-            if (/^(?:https?:\/\/\vert{}git\+)/i.test(ver)) {
+            } else if (/^(?:https?:\/\/|git\+)/i.test(ver)) {
                 addSpec(ver)
             } else if (/^[0-9]/.test(ver)) {
                 addSpec(`${pkg}==${ver}`)
@@ -294,6 +208,7 @@ string[]
             }
         }
     }
+
     if (requirementsTxtPath && nodeFs.existsSync(requirementsTxtPath)) {
         try {
             const content = nodeFs.readFileSync(requirementsTxtPath, 'utf8')
@@ -301,23 +216,56 @@ string[]
                 const line = rawLine.replace(/\s+#.*$/, '').trim()
                 if (line) addSpec(line)
             }
-        } catch { // ignore } }  return specs }  async function runPipCommand(pyBin: string, args: string[], pushLog: (msg: string) => void): Promise<{ code: number; stderr: string }> { return await new Promise((resolve) => { const proc = spawn(pyBin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: '1', PIP_NO_CACHE_DIR: '1', }, })  let stderr = '' const timer = setTimeout(() => { try { proc.kill('SIGKILL') } catch {} resolve({code: 124, stderr: 'pip install timed out (240s)'}) }, 240_000) timer.unref()  proc.stdout.on('data', (chunk) => { const text = chunk.toString().trim() if (text && (text.includes('Successfully installed') \vert{}\vert{} text.includes('Collecting'))) { pushLog(`[pip] ${text.split(/\r?\n/)[0]}`)
+        } catch {
+            // ignore
         }
     }
-)
-    proc.stderr.on('data', (chunk) => {
-        stderr += chunk.toString()
-    })
-    proc.on('error', (err) => {
-        clearTimeout(timer)
-        resolve({code: 1, stderr: err.message})
-    })
-    proc.on('close', (code) => {
-        clearTimeout(timer)
-        resolve({code: code ?? 1, stderr})
-    })
+
+    return specs
 }
-)
+
+async function runPipCommand(pyBin: string, args: string[], pushLog: (msg: string) => void): Promise<{
+    code: number;
+    stderr: string
+}> {
+    return await new Promise((resolve) => {
+        const proc = spawn(pyBin, args, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: {
+                ...process.env,
+                PIP_DISABLE_PIP_VERSION_CHECK: '1',
+                PIP_NO_CACHE_DIR: '1',
+            },
+        })
+
+        let stderr = ''
+        const timer = setTimeout(() => {
+            try {
+                proc.kill('SIGKILL')
+            } catch {
+            }
+            resolve({code: 124, stderr: 'pip install timed out (240s)'})
+        }, 240_000)
+        timer.unref()
+
+        proc.stdout.on('data', (chunk) => {
+            const text = chunk.toString().trim()
+            if (text && (text.includes('Successfully installed') || text.includes('Collecting'))) {
+                pushLog(`[pip] ${text.split(/\r?\n/)[0]}`)
+            }
+        })
+        proc.stderr.on('data', (chunk) => {
+            stderr += chunk.toString()
+        })
+        proc.on('error', (err) => {
+            clearTimeout(timer)
+            resolve({code: 1, stderr: err.message})
+        })
+        proc.on('close', (code) => {
+            clearTimeout(timer)
+            resolve({code: code ?? 1, stderr})
+        })
+    })
 }
 
 export async function installNativeDependencies(
@@ -356,14 +304,54 @@ export async function installNativeDependencies(
     const job = (async () => {
         await fs.mkdir(depsDir, {recursive: true})
         pushLog(`[Gateway] Установка зависимостей через pip (${specs.join(', ')})...`)
-        const pipArgs = ['-m', 'pip', 'install', '--no-cache-dir', '--disable-pip-version-check', '--prefer-binary', '--target', depsDir, '--upgrade', ...specs,]
-        let res = await runPipCommand(pyBin, pipArgs, pushLog)  // Если pip не был предустановлен в системе — пробуем поднять через ensurepip if (res.code !== 0 && /No module named pip/i.test(res.stderr)) { pushLog('[Gateway] pip не найден — пробую инициализировать ensurepip...') await runPipCommand(pyBin, ['-m', 'ensurepip', '--upgrade'], pushLog) res = await runPipCommand(pyBin, pipArgs, pushLog) }  if (res.code === 0) { await fs.writeFile(markerPath, hash, 'utf8') installedNativeDirs.set(depsDir, hash) pushLog('[Gateway] Все зависимости pip успешно установлены.') } else { pushLog(`[Gateway] Ошибка pip (код ${res.code}): ${res.stderr.trim().slice(-600)}`) }  return depsDir })().finally(() => { pipInflight.delete(depsDir) })  pipInflight.set(depsDir, job) return job }  export function readProcessRssMb(pid?: number): number \vert{} null { if (!pid \vert{}\vert{} pid <= 0 \vert{}\vert{} process.platform !== 'linux') { return null } try { const status = nodeFs.readFileSync(`/proc/${pid}/status`, 'utf8')
+
+        const pipArgs = [
+            '-m', 'pip', 'install',
+            '--no-cache-dir',
+            '--disable-pip-version-check',
+            '--prefer-binary',
+            '--target', depsDir,
+            '--upgrade',
+            ...specs,
+        ]
+
+        let res = await runPipCommand(pyBin, pipArgs, pushLog)
+
+        if (res.code !== 0 && /No module named pip/i.test(res.stderr)) {
+            pushLog('[Gateway] pip не найден — пробую инициализировать ensurepip...')
+            await runPipCommand(pyBin, ['-m', 'ensurepip', '--upgrade'], pushLog)
+            res = await runPipCommand(pyBin, pipArgs, pushLog)
+        }
+
+        if (res.code === 0) {
+            await fs.writeFile(markerPath, hash, 'utf8')
+            installedNativeDirs.set(depsDir, hash)
+            pushLog('[Gateway] Все зависимости pip успешно установлены.')
+        } else {
+            pushLog(`[Gateway] Ошибка pip (код ${res.code}): ${res.stderr.trim().slice(-600)}`)
+        }
+
+        return depsDir
+    })().finally(() => {
+        pipInflight.delete(depsDir)
+    })
+
+    pipInflight.set(depsDir, job)
+    return job
+}
+
+export function readProcessRssMb(pid?: number): number | null {
+    if (!pid || pid <= 0 || process.platform !== 'linux') {
+        return null
+    }
+    try {
+        const status = nodeFs.readFileSync(`/proc/${pid}/status`, 'utf8')
         const match = status.match(/^VmRSS:\s*(\d+)\s*kB/m)
         if (match) {
             return Math.round(Number(match[1]) / 1024)
         }
     } catch {
-        // Процесс завершился или /proc недоступен
+        // ignore
     }
     return null
 }

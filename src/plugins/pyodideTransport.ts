@@ -18,4 +18,4 @@ export {
     attachNodeNetworkBridges,
 } from './pyodide/nodeBridges.js'
 
-export { AIOHTTP_WASM_TRANSPORT_PY } from './pyodide/aiohttpBridgeSource.js'
+export {AIOHTTP_WASM_TRANSPORT_PY} from './pyodide/aiohttpBridgeSource.js'
